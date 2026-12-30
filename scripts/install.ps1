@@ -662,9 +662,9 @@ if (-not $ready) {
     Write-Host "  READY! 127.0.0.1:$LocalPort is live | vmmemWSL RAM: $ramStr" -ForegroundColor Green
 }
 
-# 12. Generate ready-to-import v2rayN / NekoRay / Hiddify key & copy to clipboard!
+# 12. Generate ready-to-import v2rayN / NekoRay / Hiddify / Happ key (type=tcp is universal across Xray & sing-box!) & copy to clipboard
 $cleanName = [System.Uri]::EscapeDataString("BBR-Nano-$($parsed.Remark)")
-$localUri = "vless://${localUUID}@127.0.0.1:${LocalPort}?encryption=none&security=none&type=raw#${cleanName}"
+$localUri = "vless://${localUUID}@127.0.0.1:${LocalPort}?encryption=none&security=none&type=tcp#${cleanName}"
 try { Set-Clipboard -Value $localUri } catch {}
 
 Write-Host ""

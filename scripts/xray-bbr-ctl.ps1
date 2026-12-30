@@ -99,7 +99,7 @@ function Show-Key {
     if (-not (Test-Path $CfgFile)) { throw "Config not found: $CfgFile" }
     $c = Get-Content $CfgFile -Raw | ConvertFrom-Json
     $port = ($c.localListen -split ':')[-1]
-    $uri = "vless://$($c.localUUID)@127.0.0.1:${port}?encryption=none&security=none&type=raw#BBR-Nano"
+    $uri = "vless://$($c.localUUID)@127.0.0.1:${port}?encryption=none&security=none&type=tcp#BBR-Nano"
     try { Set-Clipboard -Value $uri } catch {}
     Write-Host "`nLocal v2rayN key (copied to clipboard):" -ForegroundColor Cyan
     Write-Host "  $uri`n" -ForegroundColor Yellow
