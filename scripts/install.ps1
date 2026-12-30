@@ -106,25 +106,28 @@ function Ensure-Wsl2Installed {
 
 function Push-FileToWsl {
     param([string]$Distro, [string]$LocalPath, [string]$RemotePath, [string]$Chmod = "0644", [switch]$UnixLF)
-    $bytes = [System.IO.File]::ReadAllBytes($LocalPath)
-    if ($UnixLF) {
-        $text = [System.Text.Encoding]::UTF8.GetString($bytes) -replace "`r`n", "`n"
-        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
-    }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "wsl.exe"
-    $psi.Arguments = "-d $Distro -u root -- sh -c `"cat > $RemotePath.tmp && chmod $Chmod $RemotePath.tmp && mv -f $RemotePath.tmp $RemotePath`""
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-    $proc.StandardInput.Close()
-    $err = $proc.StandardError.ReadToEnd()
-    $proc.WaitForExit()
-    if ($proc.ExitCode -ne 0) {
-        throw "Failed to push $RemotePath into WSL ($Distro): $err"
+    $srcPath = $LocalPath
+    $tmpFile = $null
+    try {
+        if ($UnixLF) {
+            $bytes = [System.IO.File]::ReadAllBytes($LocalPath)
+            # Strip UTF-8 BOM if present and normalize CRLF -> LF
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                $bytes = $bytes[3..($bytes.Length - 1)]
+            }
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes) -replace "`r`n", "`n"
+            $tmpFile = [System.IO.Path]::GetTempFileName()
+            [System.IO.File]::WriteAllBytes($tmpFile, (New-Object System.Text.UTF8Encoding($false)).GetBytes($text))
+            $srcPath = $tmpFile
+        }
+        # Native Win32 file redirection (<) passes raw bytes with ZERO .NET StreamWriter UTF-8 BOM!
+        $shCmd = "cat > $RemotePath.tmp && chmod $Chmod $RemotePath.tmp && mv -f $RemotePath.tmp $RemotePath"
+        $out = & cmd.exe /c "wsl.exe -d $Distro -u root -- sh -c `"$shCmd`" < `"$srcPath`" 2>&1"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to push $RemotePath into WSL ($Distro): $out"
+        }
+    } finally {
+        if ($tmpFile -and (Test-Path $tmpFile)) { Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue }
     }
 }
 
@@ -535,10 +538,15 @@ if ($imp.ExitCode -ne 0) {
     throw "wsl --import bbr-xray failed (exit $($imp.ExitCode)): $($imp.StdOut) $($imp.StdErr)"
 }
 
-# Push files cleanly without UTF-8 BOM
+# Push files cleanly without UTF-8 BOM and self-verify ELF execution
 Push-FileToWsl -Distro "bbr-xray" -LocalPath $xrayBin -RemotePath "/usr/local/bin/xray-nano" -Chmod "0755"
 Push-FileToWsl -Distro "bbr-xray" -LocalPath $cfgFile -RemotePath "/etc/xray-nano.json" -Chmod "0644" -UnixLF
 Push-FileToWsl -Distro "bbr-xray" -LocalPath (Join-Path $InstallDir "start-bbr-xray.sh") -RemotePath "/usr/local/bin/start-bbr-xray.sh" -Chmod "0755" -UnixLF
+$verChk = Invoke-WslRaw -Arguments "-d bbr-xray -u root -- /usr/local/bin/xray-nano -version"
+if ($verChk.ExitCode -ne 0) {
+    throw "xray-nano verification inside WSL failed: $($verChk.StdOut) $($verChk.StdErr)"
+}
+Write-Host "  Verified binary inside WSL2: $($verChk.StdOut.Trim())" -ForegroundColor DarkGreen
 
 # 9. Create hidden VBS launcher + Windows Scheduled Task (AtLogOn, Priority=3, Auto-Restart)
 Write-Host "`n[Autostart] Registering Windows Scheduled Task 'Xray-BBR-Nano' ..." -ForegroundColor Cyan

@@ -30,42 +30,38 @@ function Write-Utf8NoBom {
 
 function Push-FileToWsl {
     param([string]$LocalPath, [string]$RemotePath, [string]$Chmod = "0644", [switch]$UnixLF)
-    $bytes = [System.IO.File]::ReadAllBytes($LocalPath)
-    if ($UnixLF) {
-        $text = [System.Text.Encoding]::UTF8.GetString($bytes) -replace "`r`n", "`n"
-        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
+    $srcPath = $LocalPath
+    $tmpFile = $null
+    try {
+        if ($UnixLF) {
+            $bytes = [System.IO.File]::ReadAllBytes($LocalPath)
+            if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) {
+                $bytes = $bytes[3..($bytes.Length - 1)]
+            }
+            $text = [System.Text.Encoding]::UTF8.GetString($bytes) -replace "`r`n", "`n"
+            $tmpFile = [System.IO.Path]::GetTempFileName()
+            [System.IO.File]::WriteAllBytes($tmpFile, (New-Object System.Text.UTF8Encoding($false)).GetBytes($text))
+            $srcPath = $tmpFile
+        }
+        $shCmd = "cat > $RemotePath.tmp && chmod $Chmod $RemotePath.tmp && mv -f $RemotePath.tmp $RemotePath"
+        $out = & cmd.exe /c "wsl.exe -d bbr-xray -u root -- sh -c `"$shCmd`" < `"$srcPath`" 2>&1"
+        if ($LASTEXITCODE -ne 0) { throw "Failed to push $RemotePath to WSL: $out" }
+    } finally {
+        if ($tmpFile -and (Test-Path $tmpFile)) { Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue }
     }
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "wsl.exe"
-    $psi.Arguments = "-d bbr-xray -u root -- sh -c `"cat > $RemotePath.tmp && chmod $Chmod $RemotePath.tmp && mv -f $RemotePath.tmp $RemotePath`""
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.CreateNoWindow = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-    $proc.StandardInput.Close()
-    $proc.WaitForExit()
-    if ($proc.ExitCode -ne 0) { throw "Failed to push $RemotePath to WSL" }
 }
 
 function Invoke-WslSh {
     param([string]$Script)
-    $clean = ":`n" + ($Script -replace "`r`n", "`n") + "`n"
-    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($clean)
-    $psi = New-Object System.Diagnostics.ProcessStartInfo
-    $psi.FileName = "wsl.exe"
-    $psi.Arguments = "-d bbr-xray -u root -- sh -s"
-    $psi.UseShellExecute = $false
-    $psi.RedirectStandardInput = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.CreateNoWindow = $true
-    $proc = [System.Diagnostics.Process]::Start($psi)
-    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-    $proc.StandardInput.Close()
-    $out = $proc.StandardOutput.ReadToEnd()
-    $proc.WaitForExit()
-    return ($out -split "`r?`n")
+    $tmpFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $clean = ($Script -replace "`r`n", "`n") + "`n"
+        [System.IO.File]::WriteAllBytes($tmpFile, (New-Object System.Text.UTF8Encoding($false)).GetBytes($clean))
+        $out = & cmd.exe /c "wsl.exe -d bbr-xray -u root -- sh -s < `"$tmpFile`" 2>&1"
+        return @($out)
+    } finally {
+        if (Test-Path $tmpFile) { Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue }
+    }
 }
 
 function Show-Status {
