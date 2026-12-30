@@ -64,17 +64,18 @@ function Show-Status {
         try { $remoteIP = (Get-Content $CfgFile -Raw | ConvertFrom-Json).remoteIP } catch {}
     }
     $dstFilter = if ($remoteIP) { "dst $remoteIP" } else { "" }
-    $out = & wsl.exe -d bbr-xray -u root -- sh -c "
-        echo '  Kernel   :' \$(uname -r)
-        echo '  Process  :' \$(ps | grep xray-nano | grep -v grep | head -n 1)
-        echo '  Link/MTU :' \$(ip link show eth0 | head -n 1)
-        echo '  Route    :' \$(ip route show default | head -n 1)
-        echo '  Qdisc    :' \$(tc qdisc show dev eth0 | head -n 1)
-        echo '  TCP Cong :' \$(cat /proc/sys/net/ipv4/tcp_congestion_control)
-        echo '  Sockets  :' \$(ss -tin $dstFilter 2>/dev/null | grep -c ESTAB) 'established'
-        echo '--- Active High-Traffic / Voice Carrier Sockets ---'
-        ss -tin $dstFilter | grep -B1 -E 'data_segs_out:[0-9]{3,}' | head -n 12 || true
-    " 2>&1
+    $shScript = @'
+echo "  Kernel   : $(uname -r)"
+echo "  Process  : $(ps | grep xray-nano | grep -v grep | head -n 1)"
+echo "  Link/MTU : $(ip link show eth0 | head -n 1)"
+echo "  Route    : $(ip route show default | head -n 1)"
+echo "  Qdisc    : $(tc qdisc show dev eth0 | head -n 1)"
+echo "  TCP Cong : $(cat /proc/sys/net/ipv4/tcp_congestion_control)"
+echo "  Sockets  : $(ss -tin __DST__ 2>/dev/null | grep -c ESTAB) established"
+echo "--- Active High-Traffic / Voice Carrier Sockets ---"
+ss -tin __DST__ | grep -B1 -E 'data_segs_out:[0-9]{3,}' | head -n 12 || true
+'@ -replace '__DST__', $dstFilter -replace "`r`n", "`n"
+    $out = & wsl.exe -d bbr-xray -u root -- sh -c $shScript 2>&1
     $out | ForEach-Object { Write-Host $_ }
 }
 
@@ -90,12 +91,17 @@ function Show-Key {
 
 function Invoke-ImportLink {
     param([string]$Raw)
-    if (-not $Raw) { $Raw = Read-Host "Paste new vless:// REALITY link" }
+    if (-not $Raw) { $Raw = Read-Host "Paste FULL vless:// REALITY link" }
     $Raw = $Raw.Trim()
     if (-not $Raw.StartsWith("vless://", [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "Link must start with vless://"
+        if ($Raw -match '^[0-9a-fA-F-]{36}@') { $Raw = "vless://" + $Raw }
+        else { throw "Link must start with vless://" }
     }
     $uri = [System.Uri]$Raw
+    $parsedGuid = [guid]::Empty
+    if (-not [guid]::TryParse($uri.UserInfo, [ref]$parsedGuid)) {
+        throw "Invalid VLESS UUID '$($uri.UserInfo)' (link looks truncated! Paste the full 36-char UUID vless:// link)."
+    }
     $q = @{}
     foreach ($pair in ($uri.Query.TrimStart('?') -split '&')) {
         if ($pair -match '^([^=]+)=(.*)$') {
@@ -120,15 +126,18 @@ function Invoke-ImportLink {
     $cfg.remoteSPX   = if ($q.ContainsKey("spx") -and $q["spx"]) { $q["spx"] } else { "/" }
     $cfg.fingerprint = if ($q.ContainsKey("fp") -and $q["fp"]) { $q["fp"] } else { "firefox" }
 
-    # Re-probe clean baseline RTT for new server
+    # Re-probe clean baseline RTT for new server (ignore spoofed <=3ms local VPN TUN ICMP replies)
     $rtts = @()
     foreach ($line in (& ping.exe -n 4 -w 1000 $ip 2>&1)) {
         if ($line -match '[=<](\d+)\s*[^\s=<0-9]+\s+TTL=') { $rtts += [int]$matches[1] }
     }
-    if ($rtts.Count -gt 0) {
-        $minR = ($rtts | Measure-Object -Minimum).Minimum
+    $minR = if ($rtts.Count -gt 0) { ($rtts | Measure-Object -Minimum).Minimum } else { -1 }
+    if ($minR -gt 3) {
         $cfg.fastRTTMs = [int][math]::Max(20, $minR + 8)
         Write-Host "  Updated fastRTTMs -> $($cfg.fastRTTMs) ms (minRTT=${minR} ms)" -ForegroundColor Green
+    } else {
+        if (-not $cfg.fastRTTMs -or $cfg.fastRTTMs -lt 30) { $cfg.fastRTTMs = 60 }
+        Write-Host "  Active VPN TUN or blocked ICMP (minRTT=${minR} ms) -> keeping safe fastRTTMs=$($cfg.fastRTTMs) ms" -ForegroundColor Yellow
     }
 
     Write-Utf8NoBom -Path $CfgFile -Text ($cfg | ConvertTo-Json -Depth 4) -UnixLF
@@ -167,13 +176,14 @@ function Invoke-Doctor {
     }
 
     # 2. WSL2 kernel/net checks
-    $chk = & wsl.exe -d bbr-xray -u root -- sh -c "
-        echo CC=\$(cat /proc/sys/net/ipv4/tcp_congestion_control)
-        echo QDISC=\$(tc qdisc show dev eth0 | head -n 1)
-        echo MTU=\$(cat /sys/class/net/eth0/mtu)
-        echo ROUTE=\$(ip route show default | head -n 1)
-        echo DROPS=\$(cat /sys/class/net/eth0/statistics/rx_dropped)/\$(cat /sys/class/net/eth0/statistics/tx_dropped)
-    " 2>&1
+    $docScript = @'
+echo "CC=$(cat /proc/sys/net/ipv4/tcp_congestion_control)"
+echo "QDISC=$(tc qdisc show dev eth0 | head -n 1)"
+echo "MTU=$(cat /sys/class/net/eth0/mtu)"
+echo "ROUTE=$(ip route show default | head -n 1)"
+echo "DROPS=$(cat /sys/class/net/eth0/statistics/rx_dropped)/$(cat /sys/class/net/eth0/statistics/tx_dropped)"
+'@ -replace "`r`n", "`n"
+    $chk = & wsl.exe -d bbr-xray -u root -- sh -c $docScript 2>&1
     $chk | ForEach-Object { Write-Host "  $_" }
 
     # 3. Path MTU DF check against configured remoteIP

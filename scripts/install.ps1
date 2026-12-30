@@ -168,6 +168,10 @@ function Parse-VlessUri {
     if (-not $uuid -or -not $hostAddr -or -not $sni -or -not $pbk) {
         throw "Incomplete vless:// link (requires uuid, host, sni, pbk)."
     }
+    $parsedGuid = [guid]::Empty
+    if (-not [guid]::TryParse($uuid, [ref]$parsedGuid)) {
+        throw "Invalid VLESS UUID '$uuid' (copy/paste truncated? Expected 36-char GUID like xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
+    }
     if ($flow -and $flow -ne "xtls-rprx-vision") {
         Write-Warning "Source link flow is '$flow'; xray-nano enforces 'xtls-rprx-vision'."
     }
