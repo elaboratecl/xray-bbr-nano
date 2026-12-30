@@ -61,6 +61,7 @@ type ServerRuntime struct {
 	LastProbeAt    time.Time
 	ConsecFails    int
 	ConsecClean    int
+	ConsecDegraded int
 	TotalFailovers int
 }
 
@@ -702,11 +703,18 @@ func (sp *ServerPool) probeAllOnce() {
 				srv.ConsecFails = 0
 				if srv.FastRTT == 0 || ms <= float64(srv.Cfg.FastRTTMs)+25.0 {
 					srv.ConsecClean++
+					srv.ConsecDegraded = 0
 				} else {
 					srv.ConsecClean = 0
+					if srv.FastRTT > 0 && ms > float64(srv.Cfg.FastRTTMs)+65.0 {
+						srv.ConsecDegraded++
+					} else {
+						srv.ConsecDegraded = 0
+					}
 				}
 			} else {
 				srv.ConsecClean = 0
+				srv.ConsecDegraded++
 				srv.ConsecFails++
 				if srv.ConsecFails >= 2 {
 					srv.Alive = false
@@ -716,6 +724,31 @@ func (sp *ServerPool) probeAllOnce() {
 		}(idx, s)
 	}
 	wg.Wait()
+
+	// Quality-based failover: if Primary stays severely degraded (>=3 consecutive checks ~75s)
+	// AND a standby backup is at least 35ms faster, switch seamlessly to the cleaner backup!
+	if !pinned && activeIdx == 0 && len(list) > 1 {
+		p := list[0]
+		p.mu.Lock()
+		pDeg := p.ConsecDegraded
+		pRTT := p.ProbeRTTMs
+		p.mu.Unlock()
+		if pDeg >= 3 {
+			bestIdx := -1
+			bestRTT := pRTT - 35.0
+			for i := 1; i < len(list); i++ {
+				list[i].mu.Lock()
+				if list[i].Alive && list[i].ProbeRTTMs > 0 && list[i].ProbeRTTMs < bestRTT {
+					bestRTT = list[i].ProbeRTTMs
+					bestIdx = i
+				}
+				list[i].mu.Unlock()
+			}
+			if bestIdx > 0 {
+				_ = sp.SwitchTo(bestIdx, false, fmt.Sprintf("quality failover: primary %.1fms -> backup %.1fms", pRTT, bestRTT))
+			}
+		}
+	}
 
 	// Hysteresis auto-recovery back to Primary (#0) when on backup & not manually pinned
 	if !pinned && activeIdx != 0 && len(list) > 0 {

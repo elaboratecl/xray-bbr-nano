@@ -219,6 +219,10 @@ func startWebDashboard(listenAddr string, pool *ServerPool, router *xudpRouter, 
 			"inCall":           inCall,
 			"callBulkPaceMbps": paceMbps,
 			"bulkConns":        bulkCnt,
+			"bulkFastHits":     bulkDirectFast.Load(),
+			"bulkRacedEscapes": bulkRacedEscapes.Load(),
+			"videoMigrations":  router.migrations.Load(),
+			"shadowSwaps":      router.voice.shadowSwaps.Load() + router.media.shadowSwaps.Load(),
 			"activeIndex":      activeIdx,
 			"pinned":           pinned,
 			"failoverCount":    failovers,
@@ -508,12 +512,12 @@ async function tick(){
 
     $('mHealth').textContent = m.health; $('mHealth').className = badgeClass(m.health);
     $('mRtt').textContent = m.active ? (m.srttMs.toFixed(1)+' ms') : 'Idle';
-    $('mSub').textContent = m.active ? ('var +/-'+m.rttVarMs.toFixed(1)+'ms | rx '+m.bytesRecvMB.toFixed(1)+'MB | sess '+m.sessions) : 'Dedicated lane activates on Screen Share';
+    $('mSub').textContent = m.active ? ('var +/-'+m.rttVarMs.toFixed(1)+'ms | rx '+m.bytesRecvMB.toFixed(1)+'MB | sess '+m.sessions+' | mig '+d.videoMigrations) : ('Isolated video lane | migrations: '+d.videoMigrations);
 
     $('spd').innerHTML = d.rxMbps.toFixed(1)+' / '+d.txMbps.toFixed(1)+' <span style="font-size:13px;color:var(--mut)">Mbps</span>';
     $('pacePill').textContent = (d.inCall && d.callBulkPaceMbps>0) ? ('CALL-SAFE '+d.callBulkPaceMbps+'M') : 'UNLIMITED';
     $('pacePill').className = (d.inCall && d.callBulkPaceMbps>0) ? 'pill ok' : 'pill';
-    $('spdSub').textContent = 'Active bulk TCP: '+d.bulkConns+' | MTU: '+d.mtu;
+    $('spdSub').textContent = 'Bulk: '+d.bulkConns+' | ECMP fast:'+d.bulkFastHits+' esc:'+d.bulkRacedEscapes+' | shadows:'+d.shadowSwaps;
 
     $('ram').textContent = d.memUsedMB.toFixed(1)+' / '+d.memTotalMB.toFixed(0)+' MB';
     $('foPill').textContent = d.failoverCount+' failovers';

@@ -15,7 +15,7 @@ import re
 p = "drivers/net/hyperv/hyperv_net.h"
 s = open(p).read()
 s2 = re.sub(r"#define NETVSC_RECEIVE_BUFFER_DEFAULT\s+\([^)]+\)", "#define NETVSC_RECEIVE_BUFFER_DEFAULT\t\t(1024 * 1024)", s, count=1)
-s2 = re.sub(r"#define NETVSC_SEND_BUFFER_DEFAULT\s+\([^)]+\)", "#define NETVSC_SEND_BUFFER_DEFAULT\t\t(512 * 1024)", s2, count=1)
+s2 = re.sub(r"#define NETVSC_SEND_BUFFER_DEFAULT\s+\([^)]+\)", "#define NETVSC_SEND_BUFFER_DEFAULT\t\t(1024 * 1024)", s2, count=1)
 s2 = re.sub(r"#define VRSS_CHANNEL_DEFAULT\s+\d+", "#define VRSS_CHANNEL_DEFAULT 1", s2, count=1)
 assert s2 != s, "hyperv_net.h patch failed!"
 open(p, "w").write(s2)

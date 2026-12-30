@@ -28,16 +28,21 @@ net.core.wmem_max = 16777216
 net.ipv4.udp_rmem_min = 65536
 net.ipv4.udp_wmem_min = 65536
 
-# Low-latency TCP tuning (prevents Nagle/autocork coalescing & speeds loss recovery)
+# Low-latency TCP tuning (prevents Nagle/autocork coalescing & stops TSPU packet reordering from causing false retransmits!)
 net.ipv4.tcp_rmem = 4096 262144 16777216
 net.ipv4.tcp_wmem = 4096 262144 16777216
-net.ipv4.tcp_notsent_lowat = 131072
+net.ipv4.tcp_notsent_lowat = 65536
 net.ipv4.tcp_autocorking = 0
 net.ipv4.tcp_slow_start_after_idle = 0
 net.ipv4.tcp_thin_linear_timeouts = 1
 net.ipv4.tcp_recovery = 1
 net.ipv4.tcp_frto = 2
-net.ipv4.tcp_base_mss = 1360
+net.ipv4.tcp_reordering = 30
+net.ipv4.tcp_max_reordering = 300
+net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
+net.ipv4.tcp_ecn = 0
+net.ipv4.tcp_base_mss = 1388
 net.core.netdev_budget = 600
 net.core.netdev_budget_usecs = 4000
 net.core.netdev_max_backlog = 8192

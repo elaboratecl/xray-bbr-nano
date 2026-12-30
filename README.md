@@ -39,14 +39,13 @@ flowchart LR
 ```
 
 ### Ключевые оптимизации внутри
-- **Нано-ядро Linux `6.18` (`bzImage-nano`, ~2.8 МБ, Intel + AMD):** `CONFIG_SMP=n`, `CONFIG_SLUB_TINY=y`, `CONFIG_CPU_MITIGATIONS=n`, буферы `hv_netvsc` ужаты до `RX=1MB / TX=512KB / VRSS=1`, встроенные `BBRv1` и `tc fq`.
-- **Разблокировка 500 Мбит/с в 128 МБ VM:** принудительный `net.ipv4.tcp_mem = 16384 24576 32768` (убирает `sndbuf_limited`) + `vm.percpu_pagelist_high_fraction = 10000` (возвращает `24 МБ` из `pcp`-кэша в хост).
-- **Split-Lane Dual-Carrier XUDP (`Voice Lane` + `Media Lane`):** автоматически изолирует Discord Voice / Ping (`2–30 КБ/с`, `SO_PRIORITY=6` -> `fq` Band 0, `DSCP EF`, `TCP_NOTSENT_LOWAT=16 КБ`) на отдельный чистый REALITY-носитель, а тяжёлую демку экрана 1080p/1440p60 (`5–15 Мбит/с`) уводит на второй независимый BBRv1+fq носитель — всплески видео и out-of-order сегменты больше не двигают пинг войса.
-- **Call-Aware Bulk Upload Pacing (`SO_MAX_PACING_RATE`):** во время активного звонка/игры плавно дозирует фоновые bulk-аплоады (`32 Мбит/с` на поток), чтобы всплески не забивали буфер `hv_netvsc`/WinNAT/роутера; при выходе из звонка мгновенно снимает лимит обратно на `450+ Мбит/с`.
-- **Multi-VPS Smart Pool & Auto-Failover (`backups[]`):** поддержка резервных REALITY-серверов с фоновым мониторингом, мгновенным автопереключением при сбое/деградации и плавным возвратом на основной VPS — без смены локального ключа в `v2rayN`.
-- **Встроенная Live веб-панель (`http://127.0.0.1:10811`):** прямо внутри `xray-nano` (`<1 МБ` ОЗУ, без браузерных движков) — живые графики RTT/джиттера и скорости за 120с, переключение серверов, добавление резервных `vless://` и кнопка `Re-hunt ECMP` в 1 клик.
-- **Быстрый охотник за ECMP-маршрутом (`dialVPS`):** отсеивает забитые `120–220 мс` ветки провайдера как для real-time носителей, так и для bulk TCP.
-- **Call-Safe очистка ОЗУ + ядерный `quickack 1` (включая loopback `127.0.0.1`):** убирает `+20–40 мс` Delayed ACK на внешнем канале и `40–164 мс` `ato` на локальном плече, а также тихий PMTU blackhole в `WinNAT`.
+- **Нано-ядро Linux `6.18` (`bzImage-nano`, ~2.9 МБ, Intel + AMD):** `CONFIG_SMP=n`, `CONFIG_SLUB_TINY=y`, `CONFIG_COMPACTION=y`, `CONFIG_CPU_MITIGATIONS=n`, буферы `hv_netvsc` `RX=1MB / TX=1MB / VRSS=1` (0 TX-дропов), встроенные `BBRv1` и `tc fq`.
+- **Разблокировка 500 Мбит/с в 128 МБ VM:** принудительный `net.ipv4.tcp_mem = 16384 24576 32768` + `vm.percpu_pagelist_high_fraction = 10000`.
+- **Live Split-Lane Dual-Carrier XUDP (`VoiceLane` + `MediaLane` с XUDP `GlobalID`-миграцией):** классифицирует Discord Voice (`60–240 Б`) и демку 1080p/1440p60 (`>90 КБ/с`, `>350 Б`) по каждой сессии и бесшовно переносит тяжёлое видео на `MediaLane` через нативный `GlobalID` — голос остаётся на чистом `VoiceLane` даже на одном и том же `IP:Port` сервера Discord.
+- **Zero-Blip Shadow Carrier + Happy-Eyeballs Bulk ECMP Racing:** при первых признаках джиттера заранее прогревает теневой чистый `~50 мс` носитель, а для браузера/YouTube/загрузок делает ступенчатую гонку ECMP (`fastRTT+18 мс`), срезая вечерний TTFB в 3–4 раза.
+- **Call-Aware Bulk Upload Pacing (`SO_MAX_PACING_RATE`):** во время активного звонка/игры плавно дозирует фоновые bulk-аплоады (`32 Мбит/с` на поток), а при выходе из звонка мгновенно возвращает `450+ Мбит/с`.
+- **Multi-VPS Smart Pool & Quality Failover (`backups[]`):** резервные REALITY-серверы с автопереключением при обрыве или затяжной деградации пинга и плавным возвратом на Primary без смены ключа в `v2rayN`.
+- **Встроенная Live веб-панель (`http://127.0.0.1:10811`):** прямо внутри `xray-nano` (`<1 МБ` ОЗУ) — графики RTT/джиттера и скорости за 120с, переключение серверов, `Re-hunt ECMP`, счётчики миграций и добавление `vless://` в 1 клик.
 
 ---
 

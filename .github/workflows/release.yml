@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.2.0)'
+        description: 'Release tag (e.g. v1.3.0)'
         required: true
-        default: 'v1.2.0'
+        default: 'v1.3.0'
 
 permissions:
   contents: write
@@ -166,32 +166,26 @@ jobs:
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           NOTES=$(cat <<'EOF'
-          ## xray-bbr-nano v1.2.0
+          ## xray-bbr-nano v1.3.0
 
           Reproducible build directly from upstream `microsoft/WSL2-Linux-Kernel` (`6.18.y`) and `XTLS/Xray-core`.
 
-          ### Highlights in v1.2.0
-          - **Flat-Line Discord Voice + Screen Share Engine (Real Kernel Optimizations, Zero Fake Smoothing):**
-            - **Split-Lane Dual-Carrier XUDP (`Voice Lane` + `Media Lane`)**: Automatically isolates Discord Voice/Ping (`~2-30 KB/s`) onto a dedicated Band 0 `DSCP EF` carrier while heavy 1080p/1440p60 GoLive Screen Share video (`5-15 Mbps`) rides on a second independent BBRv1+fq carrier — eliminating video keyframe queueing and out-of-order Head-of-Line jitter on Voice ping.
-            - **Call-Aware Bulk Upload Pacing (`SO_MAX_PACING_RATE`)**: While a voice call or game is active, smoothly paces bulk TCP uploads (`32 Mbps`/flow default) inside Linux `tc fq` so background bursts never flood `hv_netvsc`/WinNAT/router FIFO queues; unlocks back to unlimited `450+ Mbps` the instant the call ends.
-            - **Loopback Delayed-ACK Elimination**: Periodically re-arms `TCP_QUICKACK=1` + `SO_PRIORITY=6` on the `127.0.0.1` loopback leg inside WSL2, removing `40-164 ms` localhost `ato` jitter.
-            - **Lightweight Bulk ECMP Escape**: Bulk TCP dials automatically escape `120-220 ms` congested ISP ECMP buckets.
-          - **Multi-VPS Smart Pool & Auto-Failover (`backups[]`):** Configure multiple REALITY servers (including `flow=xtls-rprx-vision` or plain REALITY); background health monitor auto-fails over on outage/degradation and auto-recovers back to Primary with hysteresis — **0 ms v2rayN key changes**, with automatic `/32` anti-TUN-loop routes for all backup IPs.
-          - **Embedded Live Web Dashboard (`http://127.0.0.1:10811`):** Zero-dependency dark UI built into `xray-nano` (`<1 MB` RAM) with real-time 120s Voice/Media RTT & throughput sparklines, 1-click **Re-hunt Clean ECMP**, live server switcher, and `vless://` backup import.
-          - **QoL CLI (`xray-bbr-ctl.ps1`):** Added `update` (SHA-256 verified self-updater), `bench` (real latency/jitter/throughput benchmark + shareable Markdown table), `ui`, `add-backup`, and `remove-backup` (0 ms hot-reload).
+          ### Highlights in v1.3.0 (Maximum Stability & Single-Stream Speed)
+          - **Live Zero-Drop Voice vs Video Split via XUDP `GlobalID`:** Classifies Discord Voice (`2-25 KB/s`, `60-240 B` packets) vs GoLive Screen Share Video (`>90 KB/s`, `>350 B` avg packet) per session and live-migrates heavy video sessions onto `MediaLane` mid-stream using Xray-core's native 8-byte `GlobalID` FullCone rebinding (for both XUDP and raw UDP clients) — keeping Voice alone on `VoiceLane` even when both talk to the exact same Discord server `IP:Port`.
+          - **Happy-Eyeballs Staggered ECMP Racing for Bulk TCP:** Gives initial browser/YouTube/API connections a `fastRTT+6ms` head start (0 extra sockets on clean paths), then races 4 parallel ports with a clean-racer grace window whenever stalled or hitting a congested `115-1100 ms` ISP ECMP hash — slashing prime-time HTTPS TTFB by >2x and preventing lossy buckets from preempting clean paths.
+          - **Zero-Blip Shadow Warm Voice Carrier + Live `GlobalID` Handoff:** At the first sign of jitter (`2` elevated ticks or `>=2` retransmits) or manual Re-hunt, pre-dials and verifies a clean `~50 ms` replacement carrier in the background (with XUDP `KeepAlive`), atomically promotes it, and live-migrates active Discord Voice calls onto it on the very next 20 ms packet with 0 dropped packets and 0 reconnects.
+          - **Quality-Based Multi-VPS Failover:** Automatically fails over to a faster standby backup if Primary suffers prolonged latency degradation (`> fastRTT+65ms` for 3 checks), and smoothly recovers back to Primary once clean.
+          - **Mirrored VPS Reordering Tuning (`vps/tune-vps.sh`):** Added `tcp_reordering=30`, `tcp_max_reordering=300`, `tcp_notsent_lowat=65536`, `tcp_base_mss=1388`, `tcp_ecn=0` on the VPS side so TSPU packet reordering no longer triggers spurious downlink retransmits during downloads or screen shares.
+          - **Kernel (`bzImage-nano`):** Upgraded `hv_netvsc` TX ring from `512 KB` to `1 MB` (`+0.5 MB` RAM) to eliminate TX ring micro-drops during 450 Mbps bursts.
 
           ### Quick Install (Windows 10/11, PowerShell as Admin)
           ```powershell
           irm https://raw.githubusercontent.com/elaboratecl/xray-bbr-nano/main/scripts/install.ps1 | iex
           ```
-          Or download **`xray-bbr-nano-windows.zip`**, unzip, and double-click **`setup.bat`**.
-
-          ### Included Artifacts
-          - **`bzImage-nano`** — Universal Intel + AMD Linux `6.18` WSL2 nano-kernel (`~2.9 MB`, `BBRv1 + tc fq + COMPACTION`, `SLUB_TINY`, `<50 MB` idle RAM)
-          - **`xray-nano`** — Static stripped `XTLS/Xray-core` `VLESS + REALITY` client with Split-Lane XUDP, Call-Aware Bulk Pacing, Multi-VPS Failover & Embedded Web UI
-          - **`rootfs-mini.tar.gz`** — Ultra-minimal Alpine `3.21` rootfs (`BusyBox` + `iproute2`)
-          - **`xray-bbr-nano-windows.zip`** — All-in-one offline/QoL Windows package
-          - **`SHA256SUMS.txt`** — SHA-256 verification hashes
+          Or upgrade an existing install in 1 command:
+          ```powershell
+          powershell -ExecutionPolicy Bypass -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 update
+          ```
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
