@@ -42,6 +42,68 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($Path, $Text, $enc)
 }
 
+function Invoke-WslRaw {
+    param([string]$Arguments)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "wsl.exe"
+    $psi.Arguments = $Arguments
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $out = $proc.StandardOutput.ReadToEnd()
+    $err = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    return [PSCustomObject]@{
+        ExitCode = $proc.ExitCode
+        StdOut   = ($out -replace "`0", "")
+        StdErr   = ($err -replace "`0", "")
+    }
+}
+
+function Get-WslDistros {
+    $res = Invoke-WslRaw -Arguments "-l -q"
+    if ($res.ExitCode -ne 0) { return @() }
+    $list = @()
+    foreach ($line in ($res.StdOut -split "`r?`n")) {
+        $t = $line.Trim()
+        if ($t -and $t -notmatch 'has no installed distributions' -and $t -notmatch 'wsl\.exe --install') {
+            $list += $t
+        }
+    }
+    return $list
+}
+
+function Ensure-Wsl2Installed {
+    $wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if (-not $wslCmd) {
+        Write-Host "[ERROR] wsl.exe not found. Windows 10 2004+ / Windows 11 is required." -ForegroundColor Red
+        exit 1
+    }
+    $st = Invoke-WslRaw -Arguments "--status"
+    $combined = ($st.StdOut + "`n" + $st.StdErr)
+    $notInstalled = ($st.ExitCode -ne 0) -or ($combined -match 'is not installed|wsl\.exe --install|0x8007019e|0x80370102')
+    if ($notInstalled) {
+        Write-Host "[!] WSL2 is not installed on this PC yet." -ForegroundColor Yellow
+        $ans = Read-Host "Install WSL2 automatically right now (wsl --install --no-distribution)? [Y/n]"
+        if ($ans.Trim() -match '^(n|N)') {
+            Write-Host "  Run manually as Admin:  wsl --install --no-distribution" -ForegroundColor Gray
+            Write-Host "  Then reboot Windows and re-run this installer." -ForegroundColor Gray
+            exit 1
+        }
+        Write-Host "  Installing WSL2 (this may take 1-2 minutes)..." -ForegroundColor Cyan
+        & wsl.exe --install --no-distribution
+        Write-Host ""
+        Write-Host "  [OK] WSL2 installation triggered!" -ForegroundColor Green
+        Write-Host "  Please REBOOT Windows now (also ensure Virtualization / SVM / VT-x is enabled in BIOS)," -ForegroundColor Yellow
+        Write-Host "  then run this installer again." -ForegroundColor Yellow
+        exit 0
+    }
+    # Ensure default version is WSL2
+    $null = Invoke-WslRaw -Arguments "--set-default-version 2"
+}
+
 function Push-FileToWsl {
     param([string]$Distro, [string]$LocalPath, [string]$RemotePath, [string]$Chmod = "0644", [switch]$UnixLF)
     $bytes = [System.IO.File]::ReadAllBytes($LocalPath)
@@ -217,14 +279,8 @@ if (-not (Test-IsAdmin)) {
     }
 }
 
-# Check WSL2 presence
-$wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
-if (-not $wslCmd) {
-    Write-Host "[ERROR] WSL2 is not installed on this PC." -ForegroundColor Red
-    Write-Host "  Run:  wsl --install --no-distribution" -ForegroundColor Yellow
-    Write-Host "  Reboot Windows, then re-run this installer." -ForegroundColor Yellow
-    exit 1
-}
+# Check & auto-install WSL2 if needed
+Ensure-Wsl2Installed
 
 # Detect if running from an unzipped local release folder
 $scriptDir = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { "" }
@@ -242,7 +298,8 @@ if ($dirPrompt.Trim()) { $InstallDir = $dirPrompt.Trim() }
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 # 2. Check existing WSL distros & choose Nano vs Coexist mode
-$existingDistros = @(& wsl.exe -l -q 2>$null | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -and $_ -ne "bbr-xray" })
+$allDistros = @(Get-WslDistros)
+$existingDistros = @($allDistros | Where-Object { $_ -ne "bbr-xray" })
 if (-not $Mode) {
     Write-Host "`nSelect WSL2 Kernel Mode:" -ForegroundColor Cyan
     Write-Host "  [1] Nano Mode    - <50 MB idle RAM, custom Linux 6.18 BBRv1+fq kernel (Recommended)" -ForegroundColor White
@@ -420,19 +477,21 @@ autoMemoryReclaim=dropcache
 # 8. Import/refresh WSL2 distro 'bbr-xray'
 Write-Host "`n[WSL2] Setting up 'bbr-xray' micro-distro ..." -ForegroundColor Cyan
 $rootfsDir = Join-Path $InstallDir "rootfs"
-$hasBbr = (& wsl.exe -l -q 2>$null | ForEach-Object { ($_ -replace "`0", "").Trim() }) -contains "bbr-xray"
+$hasBbr = @(Get-WslDistros) -contains "bbr-xray"
 if ($hasBbr) {
     Write-Host "  Stopping & replacing existing 'bbr-xray' distro..." -ForegroundColor DarkGray
-    & wsl.exe --terminate bbr-xray 2>$null
-    & wsl.exe --unregister bbr-xray 2>$null
+    $null = Invoke-WslRaw -Arguments "--terminate bbr-xray"
+    $null = Invoke-WslRaw -Arguments "--unregister bbr-xray"
 }
 if ($Mode -eq "nano") {
-    & wsl.exe --shutdown 2>$null
+    $null = Invoke-WslRaw -Arguments "--shutdown"
     Start-Sleep -Seconds 2
 }
 New-Item -ItemType Directory -Force -Path $rootfsDir | Out-Null
-& wsl.exe --import bbr-xray $rootfsDir $rootfsTar --version 2
-if ($LASTEXITCODE -ne 0) { throw "wsl --import bbr-xray failed with exit code $LASTEXITCODE" }
+$imp = Invoke-WslRaw -Arguments "--import bbr-xray `"$rootfsDir`" `"$rootfsTar`" --version 2"
+if ($imp.ExitCode -ne 0) {
+    throw "wsl --import bbr-xray failed (exit $($imp.ExitCode)): $($imp.StdOut) $($imp.StdErr)"
+}
 
 # Push files cleanly without UTF-8 BOM
 Push-FileToWsl -Distro "bbr-xray" -LocalPath $xrayBin -RemotePath "/usr/local/bin/xray-nano" -Chmod "0755"
