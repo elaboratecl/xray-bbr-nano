@@ -463,7 +463,8 @@ function Invoke-Update {
         }
     }
 
-    $downloadWithVerify = {
+    # Download and SHA256-verify to *.new WHILE WSL2 is still running so VPN-routed hosts never lose internet mid-update!
+    $stageWithVerify = {
         param([string]$Name, [string]$Dest)
         if ((Test-Path $Dest) -and $hashes.ContainsKey($Name)) {
             $curH = (Get-FileHash -Path $Dest -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -472,23 +473,16 @@ function Invoke-Update {
                 return $false
             }
         }
+        $tmp = "$Dest.new"
         $url = "https://github.com/$Repo/releases/download/$latestTag/$Name"
         Write-Host "  Downloading $Name ($latestTag)..." -ForegroundColor Cyan
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing
-        } catch {
-            $ex = $_.Exception; $inEx = $ex.InnerException
-            $isLock = ($ex -is [System.IO.IOException]) -or ($inEx -is [System.IO.IOException]) -or ($ex.HResult -eq -2147024864) -or ($inEx -and $inEx.HResult -eq -2147024864)
-            if ($isLock) {
-                Write-Host "  File locked ($Name) -> stopping WSL2 and retrying..." -ForegroundColor Yellow
-                $null = Invoke-WslRaw -Arguments "--shutdown"
-                Start-Sleep -Seconds 2
-                Invoke-WebRequest -Uri $url -OutFile $Dest -UseBasicParsing
-            } else { throw }
-        }
+        Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
         if ($hashes.ContainsKey($Name)) {
-            $gotH = (Get-FileHash -Path $Dest -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($gotH -ne $hashes[$Name]) { throw "SHA256 mismatch for $Name! Expected $($hashes[$Name]), got $gotH" }
+            $gotH = (Get-FileHash -Path $tmp -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($gotH -ne $hashes[$Name]) {
+                Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+                throw "SHA256 mismatch for $Name! Expected $($hashes[$Name]), got $gotH"
+            }
             Write-Host "  [OK] SHA256 verified: $Name" -ForegroundColor Green
         }
         return $true
@@ -496,10 +490,10 @@ function Invoke-Update {
 
     $xrayBin = Join-Path $InstallDir "xray-nano"
     $kernelBin = Join-Path $InstallDir "bzImage-nano"
-    $xrayUpdated = & $downloadWithVerify "xray-nano" $xrayBin
+    $xrayUpdated = & $stageWithVerify "xray-nano" $xrayBin
     $kernelUpdated = $false
     if (Test-Path $kernelBin) {
-        $kernelUpdated = & $downloadWithVerify "bzImage-nano" $kernelBin
+        $kernelUpdated = & $stageWithVerify "bzImage-nano" $kernelBin
     }
 
     $rawBase = "https://raw.githubusercontent.com/$Repo/main"
@@ -516,13 +510,18 @@ function Invoke-Update {
     }
     Write-Host "  [OK] Updated companion scripts" -ForegroundColor Green
 
+    if ($xrayUpdated) {
+        Move-Item "$xrayBin.new" $xrayBin -Force
+    }
     Push-FileToWsl -LocalPath $xrayBin -RemotePath "/usr/local/bin/xray-nano" -Chmod "0755"
     Push-FileToWsl -LocalPath (Join-Path $InstallDir "start-bbr-xray.sh") -RemotePath "/usr/local/bin/start-bbr-xray.sh" -Chmod "0755" -UnixLF
 
     if ($kernelUpdated) {
-        Write-Host "  Kernel updated -> restarting WSL2 VM cleanly..." -ForegroundColor Cyan
+        Write-Host "  Kernel staged -> stopping WSL2 briefly to swap bzImage-nano..." -ForegroundColor Cyan
         $null = Invoke-WslRaw -Arguments "--shutdown"
         Start-Sleep -Seconds 2
+        Move-Item "$kernelBin.new" $kernelBin -Force
+        Write-Host "  [OK] Swapped bzImage-nano -> restarting WSL2 VM cleanly..." -ForegroundColor Green
         Invoke-Start
     } elseif ($xrayUpdated) {
         Invoke-Restart
