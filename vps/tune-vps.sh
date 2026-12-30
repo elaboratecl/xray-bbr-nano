@@ -10,6 +10,10 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# Ensure kernel modules for BBR and FQ are loaded if built as modules
+modprobe tcp_bbr 2>/dev/null || true
+modprobe sch_fq 2>/dev/null || true
+
 echo "=== 1. Writing /etc/sysctl.d/99-xray-bbr-nano.conf ==="
 cat > /etc/sysctl.d/99-xray-bbr-nano.conf << 'EOF'
 # xray-bbr-nano real-time BBRv1 + UDP jitter tuning
@@ -41,17 +45,22 @@ net.core.netdev_max_backlog = 8192
 # Keep Xray resident in RAM (avoid swap latency spikes)
 vm.swappiness = 1
 EOF
-sysctl --system >/dev/null
+# Apply ONLY our file (ignore any unrelated broken keys in other /etc/sysctl.d files or older kernels)
+sysctl -e -p /etc/sysctl.d/99-xray-bbr-nano.conf >/dev/null || true
 
 echo "=== 2. Installing persistent quickack 1 + tc fq (12mbit) + DSCP EF service ==="
 cat > /usr/local/sbin/vps-realtime-net.sh << 'EOF'
 #!/bin/sh
-IF=$(ip -o -4 route show default | awk '{print $5; exit}')
-GW=$(ip -o -4 route show default | awk '{print $3; exit}')
+DEF=$(ip -o -4 route show default | head -n 1)
+IF=$(printf '%s\n' "$DEF" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
+GW=$(printf '%s\n' "$DEF" | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')
 [ -n "$IF" ] || exit 0
 if [ -n "$GW" ]; then
     ip route replace default via "$GW" dev "$IF" onlink initcwnd 32 initrwnd 64 quickack 1 2>/dev/null || \
       ip route replace default via "$GW" dev "$IF" quickack 1 2>/dev/null || true
+else
+    ip route replace default dev "$IF" initcwnd 32 initrwnd 64 quickack 1 2>/dev/null || \
+      ip route replace default dev "$IF" quickack 1 2>/dev/null || true
 fi
 tc qdisc replace dev "$IF" root fq limit 40000 flow_limit 2000 buckets 2048 quantum 1514 initial_quantum 15140 low_rate_threshold 12mbit 2>/dev/null || true
 if command -v iptables >/dev/null 2>&1; then
@@ -76,11 +85,13 @@ RemainAfterExit=yes
 [Install]
 WantedBy=multi-user.target
 EOF
-systemctl daemon-reload
-systemctl enable vps-realtime-net.service >/dev/null 2>&1 || true
+if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload
+    systemctl enable vps-realtime-net.service >/dev/null 2>&1 || true
+fi
 
 echo "=== 3. Boosting x-ui / xray priority (live, no restart!) ==="
-if systemctl list-unit-files | grep -q '^x-ui\.service'; then
+if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files | grep -q '^x-ui\.service'; then
     mkdir -p /etc/systemd/system/x-ui.service.d
     cat > /etc/systemd/system/x-ui.service.d/20-realtime-priority.conf << 'EOF'
 [Service]
@@ -91,11 +102,13 @@ MemorySwapMax=0
 EOF
     systemctl daemon-reload
 fi
-for p in $(pgrep -f 'xray|x-ui' 2>/dev/null || true); do
+for p in $(pgrep -x 'xray-linux-amd6' 2>/dev/null || true) $(pgrep -x 'xray-linux-arm6' 2>/dev/null || true) $(pgrep -x 'xray' 2>/dev/null || true) $(pgrep -x 'x-ui' 2>/dev/null || true); do
     renice -n -10 -p "$p" >/dev/null 2>&1 || true
 done
 
 echo "=== DONE! Verified live VPS network state ==="
+DEF=$(ip -o -4 route show default | head -n 1)
+IF=$(printf '%s\n' "$DEF" | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')
 ip route show default
-tc qdisc show dev "$(ip -o -4 route show default | awk '{print $5; exit}')"
-sysctl net.ipv4.tcp_congestion_control net.core.rmem_default net.ipv4.tcp_notsent_lowat
+[ -n "$IF" ] && tc qdisc show dev "$IF" || true
+sysctl net.ipv4.tcp_congestion_control net.core.rmem_default net.ipv4.tcp_notsent_lowat 2>/dev/null || true
