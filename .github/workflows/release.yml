@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.3.0)'
+        description: 'Release tag (e.g. v1.3.1)'
         required: true
-        default: 'v1.3.0'
+        default: 'v1.3.1'
 
 permissions:
   contents: write
@@ -166,11 +166,17 @@ jobs:
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           NOTES=$(cat <<'EOF'
-          ## xray-bbr-nano v1.3.0
+          ## xray-bbr-nano v1.3.1
 
           Reproducible build directly from upstream `microsoft/WSL2-Linux-Kernel` (`6.18.y`) and `XTLS/Xray-core`.
 
-          ### Highlights in v1.3.0 (Maximum Stability & Single-Stream Speed)
+          ### Hotfixes in v1.3.1 (Rock-Solid Flat-Line Discord & Game Stability)
+          - **Fixed Shadow-Carrier Thrashing & 45s 5000ms UDP Stalls:** Removed hyper-aggressive `ELEVATED` shadow swapping (now swaps ONLY on real sustained `DEGRADED >105ms` for 5s or loss burst `>=5 retrans/s` for 2s), enforced a strict **90-second cooldown**, and required the replacement carrier to be genuinely **`>=20 ms` faster** than the active carrier before swapping.
+          - **2.5-Second Blackhole Watchdog:** After any live `GlobalID` migration (`VoiceLane -> MediaLane` or shadow swap), verifies downlink packets are flowing; if VPS `XUDPManager` ever hits a rebind conflict (0 RX after 5 TX packets in 2.5s), immediately self-heals instead of hanging until the app's 45s timeout.
+          - **Game-Safe Video Split Classifier:** Raised `MediaLane` video promotion to `>160 KB/s` & `avgPkt >450 B` for 2 consecutive seconds (`firstLen >950 B`) so competitive games (CS2, Valorant, etc., 40-130 KB/s) stay pinned to Band-0 `DSCP EF` `VoiceLane` while GoLive Screen Share video (250-1800 KB/s) smoothly isolates onto `MediaLane`.
+          - **VPN-Safe Self-Updater (`xray-bbr-ctl.ps1 update`):** Downloads and SHA-256-verifies all release artifacts into `*.new` while WSL2 is still online before briefly stopping WSL2 to swap `bzImage-nano`.
+
+          ### Core Features from v1.3.0
           - **Live Zero-Drop Voice vs Video Split via XUDP `GlobalID`:** Classifies Discord Voice (`2-25 KB/s`, `60-240 B` packets) vs GoLive Screen Share Video (`>90 KB/s`, `>350 B` avg packet) per session and live-migrates heavy video sessions onto `MediaLane` mid-stream using Xray-core's native 8-byte `GlobalID` FullCone rebinding (for both XUDP and raw UDP clients) — keeping Voice alone on `VoiceLane` even when both talk to the exact same Discord server `IP:Port`.
           - **Happy-Eyeballs Staggered ECMP Racing for Bulk TCP:** Gives initial browser/YouTube/API connections a `fastRTT+6ms` head start (0 extra sockets on clean paths), then races 4 parallel ports with a clean-racer grace window whenever stalled or hitting a congested `115-1100 ms` ISP ECMP hash — slashing prime-time HTTPS TTFB by >2x and preventing lossy buckets from preempting clean paths.
           - **Zero-Blip Shadow Warm Voice Carrier + Live `GlobalID` Handoff:** At the first sign of jitter (`2` elevated ticks or `>=2` retransmits) or manual Re-hunt, pre-dials and verifies a clean `~50 ms` replacement carrier in the background (with XUDP `KeepAlive`), atomically promotes it, and live-migrates active Discord Voice calls onto it on the very next 20 ms packet with 0 dropped packets and 0 reconnects.

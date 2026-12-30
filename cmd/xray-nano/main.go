@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	version          = "1.3.0"
+	version          = "1.3.1"
 	bulkDirectFast   atomic.Uint64
 	bulkRacedEscapes atomic.Uint64
 )
@@ -582,8 +582,10 @@ type muxSession struct {
 	lastAckArm     atomic.Int64
 	rxBytes        atomic.Uint64
 	txBytes        atomic.Uint64
+	rxPkts         atomic.Uint64
 	secPkts        atomic.Uint64
 	totalPkts      atomic.Uint64
+	heavyHits      int         // consecutive 1s ticks exceeding video bitrate + avg packet size
 	detached       atomic.Bool // true when live-migrated via GlobalID (do NOT close inConn on old carrier end!)
 	promoteToMedia atomic.Bool // set by 1s classifier when session exceeds video bitrate & avg packet size
 	closed         atomic.Bool
@@ -605,6 +607,7 @@ func (s *muxSession) writeDownlink(frame []byte) error {
 		payload = frame[hdrEnd:] // already exact [2B big-endian dataLen][UDP payload]!
 	}
 	s.rxBytes.Add(uint64(len(payload)))
+	s.rxPkts.Add(1)
 	s.secPkts.Add(1)
 	s.totalPkts.Add(1)
 	s.writeMu.Lock()
@@ -676,6 +679,7 @@ type xudpPool struct {
 	activePtr   atomic.Pointer[xudpCarrier] // lock-free snapshot for Stats/Web UI (0 contention!)
 	retiredPtr  atomic.Pointer[xudpCarrier] // tracks active call while rotating to a cleaner ECMP carrier
 	prewarming  atomic.Bool                 // prevents concurrent shadow pre-warm races
+	lastSwapAt  atomic.Int64                // unix nano of last shadow swap (enforces 90s cooldown!)
 	shadowSwaps atomic.Uint64               // count of proactive zero-blip shadow carrier swaps
 }
 
@@ -978,6 +982,11 @@ func (p *xudpPool) Stats() CarrierStats {
 // XUDP KeepAlive so the VPS transitions from 4s handshake timeout to 300s idle, and atomically
 // promotes it as p.active so the next Discord rotation/session snaps onto a ~50ms path in 0 ms!
 func (p *xudpPool) prewarmAndSwap(reason string, force bool) {
+	if !force {
+		if last := p.lastSwapAt.Load(); last > 0 && time.Since(time.Unix(0, last)) < 90*time.Second {
+			return
+		}
+	}
 	if !p.prewarming.CompareAndSwap(false, true) {
 		return
 	}
@@ -1010,14 +1019,23 @@ func (p *xudpPool) prewarmAndSwap(reason string, force bool) {
 
 	p.dialMu.Lock()
 	old := p.active
-	if !force && old != nil && newC.server == old.server && newC.server.FastRTT > 0 && newC.dialRTT > newC.server.FastRTT+20*time.Millisecond {
-		// New probe was no cleaner than target; drop standby silently
-		p.dialMu.Unlock()
-		newC.closeAll()
-		return
+	if !force && old != nil && newC.server == old.server {
+		var oldSRTT time.Duration
+		if ti, ok := getTCPInfo(old.rawOut); ok && ti.Rtt > 0 {
+			oldSRTT = time.Duration(ti.Rtt) * time.Microsecond
+		}
+		// Only swap automatically if the new carrier is genuinely clean AND at least 20ms faster than current!
+		notClean := newC.server.FastRTT > 0 && newC.dialRTT > newC.server.FastRTT+15*time.Millisecond
+		notFaster := oldSRTT > 0 && newC.dialRTT+20*time.Millisecond >= oldSRTT
+		if notClean || notFaster {
+			p.dialMu.Unlock()
+			newC.closeAll()
+			return
+		}
 	}
 	p.active = newC
 	p.activePtr.Store(newC)
+	p.lastSwapAt.Store(time.Now().UnixNano())
 	p.dialMu.Unlock()
 
 	if old != nil && old != newC {
@@ -1043,7 +1061,8 @@ func (p *xudpPool) CheckHealthAndClassify() CarrierStats {
 		return st
 	}
 
-	// Proactive Shadow Carrier Pre-Warm on VoiceLane at the FIRST sign of jitter/retransmits!
+	// Only trigger automatic Shadow Carrier swap on REAL sustained degradation (>=5s DEGRADED >105ms,
+	// or sustained burst packet loss >=5 retrans/s for 2s). NEVER thrash a healthy 55-75ms live call!
 	c.mu.Lock()
 	deltaRet := uint32(0)
 	if st.TotalRetrans >= c.prevTickRetrans {
@@ -1054,22 +1073,22 @@ func (p *xudpPool) CheckHealthAndClassify() CarrierStats {
 	shadowReason := ""
 	if st.Health == "DEGRADED" {
 		c.degradeHits++
-		c.elevatedHits++
-		if c.degradeHits >= 3 {
+		if c.degradeHits >= 5 {
 			needShadow = true
 			shadowReason = fmt.Sprintf("degraded %.1fms", st.SRTTMs)
 			c.degradeHits = 0
 		}
-	} else if st.Health == "ELEVATED" || (p.lane == "voice" && deltaRet >= 2) {
+	} else {
 		c.degradeHits = 0
+	}
+	if p.lane == "voice" && deltaRet >= 5 {
 		c.elevatedHits++
-		if p.lane == "voice" && c.elevatedHits >= 2 {
+		if c.elevatedHits >= 2 {
 			needShadow = true
-			shadowReason = fmt.Sprintf("jitter +/-%.1fms ret+%d", st.RTTVarMs, deltaRet)
+			shadowReason = fmt.Sprintf("loss burst ret+%d/s srtt %.1fms", deltaRet, st.SRTTMs)
 			c.elevatedHits = 0
 		}
 	} else {
-		c.degradeHits = 0
 		c.elevatedHits = 0
 	}
 	c.mu.Unlock()
@@ -1078,16 +1097,22 @@ func (p *xudpPool) CheckHealthAndClassify() CarrierStats {
 		go p.prewarmAndSwap(shadowReason, false)
 	}
 
-	// True Packet-Size + Bitrate Classifier on VoiceLane:
-	// Discord Voice = 2-25 KB/s & avgPkt 60-240 B -> STAYS PURE ON VOICELANE!
-	// Discord GoLive Screen Share Video = >90 KB/s & avgPkt >350 B -> LIVE-MIGRATES to MediaLane via XUDP GlobalID!
+	// True Packet-Size + Bitrate Classifier on VoiceLane (with 2-second hysteresis):
+	// Discord Voice (2-25 KB/s) & Games like CS2 (40-130 KB/s) -> STAY ON BAND-0 VOICELANE!
+	// Discord GoLive Screen Share Video (>160 KB/s & avgPkt >450 B for 2s) -> LIVE-MIGRATES to MediaLane!
 	if p.lane == "voice" {
 		c.mu.Lock()
 		for _, s := range c.sessions {
 			secBytes := s.rxBytes.Swap(0) + s.txBytes.Swap(0)
 			secPkts := s.secPkts.Swap(0)
-			if s.migratable && !s.detached.Load() && secBytes > 90*1024 && secPkts > 0 && (secBytes/secPkts) > 350 {
-				s.promoteToMedia.Store(true)
+			if s.migratable && !s.detached.Load() && secBytes > 160*1024 && secPkts > 0 && (secBytes/secPkts) > 450 {
+				s.heavyHits++
+				if s.heavyHits >= 2 {
+					s.promoteToMedia.Store(true)
+					s.heavyHits = 0
+				}
+			} else {
+				s.heavyHits = 0
 			}
 		}
 		c.mu.Unlock()
@@ -1361,7 +1386,7 @@ func (r *xudpRouter) handleMuxConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 	destKey := parseXUDPNewDest(firstFrame)
 	inWriteMu := &sync.Mutex{}
 	targetPool := r.voice
-	if len(firstFrame) > 550 && r.voice.activePtr.Load() != nil {
+	if len(firstFrame) > 950 && r.voice.activePtr.Load() != nil {
 		targetPool = r.media
 	}
 
@@ -1391,6 +1416,10 @@ func (r *xudpRouter) handleMuxConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 	const idleTimeout = 90 * time.Second
 	var pktCount uint32
 	var lastRetireTry time.Time
+	var migAt time.Time
+	var migRxBase uint64
+	var migTxCount uint32
+	var migRetried bool
 	for {
 		_ = inConn.SetReadDeadline(time.Now().Add(idleTimeout))
 		frame, _, status, err := readXUDPFrame(inConn, scratch)
@@ -1411,18 +1440,58 @@ func (r *xudpRouter) handleMuxConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 			continue
 		}
 
-		// Zero-drop GlobalID live migration for XUDP clients (v2rayN / Xray-core):
+		// Zero-drop GlobalID live migration + 2.5s post-migration blackhole watchdog:
 		// 1) Heavy Screen Share Video promoted VoiceLane -> MediaLane mid-call!
-		// 2) Active session seamlessly jumps off a retired/degraded carrier onto a pre-warmed clean Shadow Carrier!
+		// 2) Active session jumps off a truly degraded/retired carrier onto a verified-faster Shadow Carrier!
+		// 3) If VPS XUDPManager ever rejects a rebind (0 downlink pkts for 2.5s after >=5 TX pkts),
+		//    immediately self-heal with a fresh GlobalID / clean session instead of hanging 45s at 5000ms!
 		outFrame := frame
 		if migratable && status == 0x02 && frame[5]&0x01 != 0 {
-			if c.pool == r.voice && sess.promoteToMedia.Swap(false) {
+			if !migAt.IsZero() {
+				if sess.rxPkts.Load() > migRxBase {
+					migAt = time.Time{}
+					migRetried = false
+				} else {
+					migTxCount++
+					if migTxCount >= 5 && time.Since(migAt) > 2500*time.Millisecond {
+						if !migRetried {
+							_, _ = rand.Read(globalID[:])
+							globalID[0] |= 0x01
+							if c2, sid2, sess2, merr := c.pool.acquire(inConn, destKey, false, true, inWriteMu); merr == nil {
+								if mf, mok := buildXUDPMigrateFrame(frame, sid2, savedAddr, globalID); mok {
+									oldC, oldSID, oldSess := c, sid, sess
+									oldSess.detached.Store(true)
+									c, sid, sess = c2, sid2, sess2
+									outFrame = mf
+									time.AfterFunc(2*time.Second, func() { oldC.removeSession(oldSID, false) })
+									migAt = time.Now()
+									migRxBase = sess.rxPkts.Load()
+									migTxCount = 0
+									migRetried = true
+									fmt.Printf("xray-nano blackhole watchdog healed XUDP [%s] (%s) in 2.5s\n", c.pool.lane, destKey)
+								} else {
+									c2.removeSession(sid2, false)
+									return
+								}
+							} else {
+								return
+							}
+						} else {
+							return
+						}
+					}
+				}
+			} else if c.pool == r.voice && sess.promoteToMedia.Swap(false) {
 				if c2, sid2, sess2, merr := r.media.acquire(inConn, destKey, false, true, inWriteMu); merr == nil {
 					if mf, mok := buildXUDPMigrateFrame(frame, sid2, savedAddr, globalID); mok {
 						oldC, oldSID, oldSess := c, sid, sess
 						oldSess.detached.Store(true)
 						c, sid, sess = c2, sid2, sess2
 						outFrame = mf
+						migAt = time.Now()
+						migRxBase = sess.rxPkts.Load()
+						migTxCount = 0
+						migRetried = false
 						time.AfterFunc(3*time.Second, func() { oldC.removeSession(oldSID, false) })
 						r.migrations.Add(1)
 						fmt.Printf("xray-nano live-migrated XUDP video session (%s) VoiceLane -> MediaLane (0ms GlobalID rebind)\n", destKey)
@@ -1430,7 +1499,7 @@ func (r *xudpRouter) handleMuxConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 						c2.removeSession(sid2, false)
 					}
 				}
-			} else if c.retiredFlag.Load() && time.Since(lastRetireTry) > 3*time.Second {
+			} else if c.retiredFlag.Load() && time.Since(lastRetireTry) > 15*time.Second {
 				nextActive := c.pool.activePtr.Load()
 				if (nextActive != nil && nextActive != c) || c.server != c.pool.srvPool.Active() {
 					lastRetireTry = time.Now()
@@ -1440,6 +1509,10 @@ func (r *xudpRouter) handleMuxConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 							oldSess.detached.Store(true)
 							c, sid, sess = c2, sid2, sess2
 							outFrame = mf
+							migAt = time.Now()
+							migRxBase = sess.rxPkts.Load()
+							migTxCount = 0
+							migRetried = false
 							time.AfterFunc(3*time.Second, func() { oldC.removeSession(oldSID, false) })
 							fmt.Printf("xray-nano live-migrated XUDP [%s] session (%s) -> clean shadow carrier (0ms GlobalID rebind)\n", c.pool.lane, destKey)
 						} else {
@@ -1517,7 +1590,7 @@ func (r *xudpRouter) handleUDPConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 
 	inWriteMu := &sync.Mutex{}
 	targetPool := r.voice
-	if firstLen > 550 && r.voice.activePtr.Load() != nil {
+	if firstLen > 950 && r.voice.activePtr.Load() != nil {
 		targetPool = r.media
 	}
 	c, sid, sess, err := targetPool.acquire(inConn, destKey, true, true, inWriteMu)
@@ -1554,6 +1627,10 @@ func (r *xudpRouter) handleUDPConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 	const idleTimeout = 90 * time.Second
 	var pktCount uint32
 	var lastRetireTry time.Time
+	var migAt time.Time
+	var migRxBase uint64
+	var migTxCount uint32
+	var migRetried bool
 
 	for {
 		_ = inConn.SetReadDeadline(time.Now().Add(idleTimeout))
@@ -1570,22 +1647,54 @@ func (r *xudpRouter) handleUDPConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 			continue
 		}
 
-		// Zero-drop GlobalID live migration:
-		// 1) Heavy Screen Share Video promoted from VoiceLane -> MediaLane
-		// 2) Active session seamlessly jumps off a retired/degraded carrier onto a pre-warmed clean Shadow Carrier (0ms!)
+		// Zero-drop GlobalID live migration + 2.5s blackhole watchdog:
 		var hdr []byte
-		if c.pool == r.voice && sess.promoteToMedia.Swap(false) {
+		if !migAt.IsZero() {
+			if sess.rxPkts.Load() > migRxBase {
+				migAt = time.Time{}
+				migRetried = false
+			} else {
+				migTxCount++
+				if migTxCount >= 5 && time.Since(migAt) > 2500*time.Millisecond {
+					if !migRetried {
+						_, _ = rand.Read(globalID[:])
+						globalID[0] |= 0x01
+						if c2, sid2, sess2, merr := c.pool.acquire(inConn, destKey, true, true, inWriteMu); merr == nil {
+							oldC, oldSID, oldSess := c, sid, sess
+							oldSess.detached.Store(true)
+							c, sid, sess = c2, sid2, sess2
+							binary.BigEndian.PutUint16(keepHdr[2:4], sid)
+							hdr = buildNewHdr(sid)
+							time.AfterFunc(2*time.Second, func() { oldC.removeSession(oldSID, false) })
+							migAt = time.Now()
+							migRxBase = sess.rxPkts.Load()
+							migTxCount = 0
+							migRetried = true
+							fmt.Printf("xray-nano blackhole watchdog healed UDP [%s] (%s) in 2.5s\n", c.pool.lane, destKey)
+						} else {
+							return
+						}
+					} else {
+						return
+					}
+				}
+			}
+		} else if c.pool == r.voice && sess.promoteToMedia.Swap(false) {
 			if c2, sid2, sess2, merr := r.media.acquire(inConn, destKey, true, true, inWriteMu); merr == nil {
 				oldC, oldSID, oldSess := c, sid, sess
 				oldSess.detached.Store(true) // keep inConn alive & drain in-flight packets via shared inWriteMu!
 				c, sid, sess = c2, sid2, sess2
 				binary.BigEndian.PutUint16(keepHdr[2:4], sid)
 				hdr = buildNewHdr(sid) // same GlobalID -> VPS XUDPManager seamlessly rebinds exact same UDP port!
+				migAt = time.Now()
+				migRxBase = sess.rxPkts.Load()
+				migTxCount = 0
+				migRetried = false
 				time.AfterFunc(3*time.Second, func() { oldC.removeSession(oldSID, false) })
 				r.migrations.Add(1)
 				fmt.Printf("xray-nano live-migrated heavy video session (%s) VoiceLane -> MediaLane (0ms GlobalID rebind)\n", destKey)
 			}
-		} else if c.retiredFlag.Load() && time.Since(lastRetireTry) > 3*time.Second {
+		} else if c.retiredFlag.Load() && time.Since(lastRetireTry) > 15*time.Second {
 			nextActive := c.pool.activePtr.Load()
 			if (nextActive != nil && nextActive != c) || c.server != c.pool.srvPool.Active() {
 				lastRetireTry = time.Now()
@@ -1595,6 +1704,10 @@ func (r *xudpRouter) handleUDPConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 					c, sid, sess = c2, sid2, sess2
 					binary.BigEndian.PutUint16(keepHdr[2:4], sid)
 					hdr = buildNewHdr(sid)
+					migAt = time.Now()
+					migRxBase = sess.rxPkts.Load()
+					migTxCount = 0
+					migRetried = false
 					time.AfterFunc(3*time.Second, func() { oldC.removeSession(oldSID, false) })
 					fmt.Printf("xray-nano live-migrated [%s] session (%s) -> clean shadow carrier (0ms GlobalID rebind)\n", c.pool.lane, destKey)
 				}
