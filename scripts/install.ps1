@@ -169,11 +169,12 @@ function Parse-VlessUri {
     $remark = if ($uri.Fragment) { [System.Uri]::UnescapeDataString($uri.Fragment.TrimStart('#')) } else { "BBR-Nano" }
 
     if (-not $uuid -or -not $hostAddr -or -not $sni -or -not $pbk) {
-        throw "Incomplete vless:// link (requires uuid, host, sni, pbk)."
+        throw "Incomplete vless:// link (requires id/uuid, host, sni, pbk)."
     }
+    # Xray-core uuid.ParseString accepts either a standard GUID (32-36 chars) OR any custom 1-30 char string (hashed via UUIDv5)
     $parsedGuid = [guid]::Empty
-    if (-not [guid]::TryParse($uuid, [ref]$parsedGuid)) {
-        throw "Invalid VLESS UUID '$uuid' (copy/paste truncated? Expected 36-char GUID like xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."
+    if ($uuid.Length -gt 30 -and (-not [guid]::TryParse($uuid, [ref]$parsedGuid))) {
+        throw "Invalid VLESS ID '$uuid' (expected 1-30 char custom string or standard 36-char UUID)."
     }
     if ($flow -and $flow -ne "xtls-rprx-vision") {
         Write-Warning "Source link flow is '$flow'; xray-nano enforces 'xtls-rprx-vision'."
@@ -381,7 +382,7 @@ if ($VlessLink.Trim()) {
     if ($clipLink) {
         try {
             $cand = Parse-VlessUri -Raw $clipLink
-            $uMask = $cand.RemoteUUID.Substring(0, 8) + "-****"
+            $uMask = if ($cand.RemoteUUID.Length -gt 8) { $cand.RemoteUUID.Substring(0, 8) + "-****" } else { $cand.RemoteUUID }
             Write-Host "`n[Clipboard] Detected valid vless:// REALITY link in clipboard:" -ForegroundColor Green
             Write-Host "  Server: $($cand.RemoteAddr) | SNI: $($cand.RemoteSNI) | UUID: $uMask | fp: $($cand.Fingerprint)" -ForegroundColor White
             $useClip = Read-Host "Use this link from clipboard? [Y/n]"
@@ -414,7 +415,7 @@ if ($VlessLink.Trim()) {
             Write-Host "  Parsed server: $($parsed.RemoteAddr) | SNI: $($parsed.RemoteSNI) | fp: $($parsed.Fingerprint)" -ForegroundColor Green
         } catch {
             Write-Host "  [!] $_" -ForegroundColor Yellow
-            Write-Host "  Make sure the link contains your 36-char UUID before '@', e.g.: vless://xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx@host:443?..." -ForegroundColor DarkGray
+            Write-Host "  Make sure the link has your VLESS ID before '@', e.g.: vless://<uuid-or-id>@host:443?..." -ForegroundColor DarkGray
         }
     }
 }

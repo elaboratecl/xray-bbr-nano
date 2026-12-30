@@ -114,9 +114,10 @@ function Invoke-ImportLink {
         else { throw "Link must start with vless://" }
     }
     $uri = [System.Uri]$Raw
+    $uid = $uri.UserInfo
     $parsedGuid = [guid]::Empty
-    if (-not [guid]::TryParse($uri.UserInfo, [ref]$parsedGuid)) {
-        throw "Invalid VLESS UUID '$($uri.UserInfo)' (link looks truncated! Paste the full 36-char UUID vless:// link)."
+    if (-not $uid -or ($uid.Length -gt 30 -and (-not [guid]::TryParse($uid, [ref]$parsedGuid)))) {
+        throw "Invalid VLESS ID '$uid' (expected 1-30 char custom string or standard 36-char UUID)."
     }
     $q = @{}
     foreach ($pair in ($uri.Query.TrimStart('?') -split '&')) {
