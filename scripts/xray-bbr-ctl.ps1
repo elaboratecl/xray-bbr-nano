@@ -123,7 +123,7 @@ function Invoke-ImportLink {
     # Re-probe clean baseline RTT for new server
     $rtts = @()
     foreach ($line in (& ping.exe -n 4 -w 1000 $ip 2>&1)) {
-        if ($line -match '(?:time|время)[=<](\d+)\s*(?:ms|мс)') { $rtts += [int]$matches[1] }
+        if ($line -match '[=<](\d+)\s*\S+\s+TTL=') { $rtts += [int]$matches[1] }
     }
     if ($rtts.Count -gt 0) {
         $minR = ($rtts | Measure-Object -Minimum).Minimum
