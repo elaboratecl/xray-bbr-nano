@@ -15,7 +15,7 @@ permissions:
   contents: write
 
 env:
-  XRAY_CORE_COMMIT: d58322b
+  XRAY_CORE_COMMIT: d58322b5b82d05acbc155253b4a953b565caafda
   WSL_KERNEL_BRANCH: linux-msft-wsl-6.18.y
   ALPINE_TAG: '3.21'
 
@@ -30,6 +30,7 @@ jobs:
         with:
           go-version: '1.27.x'
           check-latest: true
+          cache: false
 
       - name: Fetch XTLS/Xray-core & build xray-nano
         run: |
