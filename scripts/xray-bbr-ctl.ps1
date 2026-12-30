@@ -48,6 +48,26 @@ function Push-FileToWsl {
     if ($proc.ExitCode -ne 0) { throw "Failed to push $RemotePath to WSL" }
 }
 
+function Invoke-WslSh {
+    param([string]$Script)
+    $clean = ":`n" + ($Script -replace "`r`n", "`n") + "`n"
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($clean)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "wsl.exe"
+    $psi.Arguments = "-d bbr-xray -u root -- sh -s"
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $proc.StandardInput.Close()
+    $out = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
+    return ($out -split "`r?`n")
+}
+
 function Show-Status {
     Write-Host "`n=== xray-bbr-nano STATUS ===" -ForegroundColor Cyan
     $vmmem = Get-Process vmmemWSL -ErrorAction SilentlyContinue
@@ -75,8 +95,8 @@ echo "  Sockets  : $(ss -tin __DST__ 2>/dev/null | grep -c ESTAB) established"
 echo "--- Active High-Traffic / Voice Carrier Sockets ---"
 ss -tin __DST__ | grep -B1 -E 'data_segs_out:[0-9]{3,}' | head -n 12 || true
 '@ -replace '__DST__', $dstFilter -replace "`r`n", "`n"
-    $out = & wsl.exe -d bbr-xray -u root -- sh -c $shScript 2>&1
-    $out | ForEach-Object { Write-Host $_ }
+    $out = Invoke-WslSh -Script $shScript
+    $out | Where-Object { $_ -ne "" } | ForEach-Object { Write-Host $_ }
 }
 
 function Show-Key {
@@ -183,16 +203,17 @@ echo "MTU=$(cat /sys/class/net/eth0/mtu)"
 echo "ROUTE=$(ip route show default | head -n 1)"
 echo "DROPS=$(cat /sys/class/net/eth0/statistics/rx_dropped)/$(cat /sys/class/net/eth0/statistics/tx_dropped)"
 '@ -replace "`r`n", "`n"
-    $chk = & wsl.exe -d bbr-xray -u root -- sh -c $docScript 2>&1
-    $chk | ForEach-Object { Write-Host "  $_" }
+    $chk = Invoke-WslSh -Script $docScript
+    $chk | Where-Object { $_ -ne "" } | ForEach-Object { Write-Host "  $_" }
 
     # 3. Path MTU DF check against configured remoteIP
-    $payload = [int]$cfg.mtu - 28
+    $mtuVal = if ($cfg.mtu) { [int]$cfg.mtu } else { 1460 }
+    $payload = $mtuVal - 28
     $pOk = & ping.exe -n 2 -w 1000 -f -l $payload $cfg.remoteIP 2>&1
     if ($LASTEXITCODE -eq 0 -and ($pOk -match 'TTL=')) {
-        Write-Host "  [OK] DF ping at configured MTU $($cfg.mtu) (payload $payload) to $($cfg.remoteIP) PASSED" -ForegroundColor Green
+        Write-Host "  [OK] DF ping at configured MTU $mtuVal (payload $payload) to $($cfg.remoteIP) PASSED" -ForegroundColor Green
     } else {
-        Write-Host "  [WARN] DF ping at MTU $($cfg.mtu) did not pass (ICMP blocked or MTU too high)" -ForegroundColor Yellow
+        Write-Host "  [WARN] DF ping at MTU $mtuVal did not pass (ICMP blocked or MTU too high)" -ForegroundColor Yellow
     }
 
     # 4. RAM & Priority check
