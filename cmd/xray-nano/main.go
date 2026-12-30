@@ -448,6 +448,7 @@ type muxSession struct {
 	lastAckArm atomic.Int64
 	rxBytes    atomic.Uint64
 	txBytes    atomic.Uint64
+	totalPkts  atomic.Uint64
 	closed     atomic.Bool
 }
 
@@ -467,6 +468,7 @@ func (s *muxSession) writeDownlink(frame []byte) error {
 		payload = frame[hdrEnd:] // already exact [2B big-endian dataLen][UDP payload]!
 	}
 	s.rxBytes.Add(uint64(len(payload)))
+	s.totalPkts.Add(1)
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.closed.Load() {
@@ -750,7 +752,7 @@ func (p *xudpPool) retireActive() {
 	}
 }
 
-func (p *xudpPool) hasDifferentDest(destKey string) bool {
+func (p *xudpPool) hasActiveDifferentDest(destKey string) bool {
 	if destKey == "" {
 		return false
 	}
@@ -761,10 +763,13 @@ func (p *xudpPool) hasDifferentDest(destKey string) bool {
 	if c == nil {
 		return false
 	}
+	cutoff := time.Now().Add(-5 * time.Second).UnixNano()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, s := range c.sessions {
-		if s.destKey != "" && s.destKey != destKey {
+		// Only count an ACTIVELY streaming realtime session (lastAct < 5s & >= 15 packets),
+		// so idle DNS/STUN/QUIC background UDP sockets NEVER steal VoiceLane from Discord Voice!
+		if s.destKey != "" && s.destKey != destKey && s.lastAct.Load() >= cutoff && s.totalPkts.Load() >= 15 {
 			return true
 		}
 	}
@@ -847,12 +852,12 @@ func (p *xudpPool) CheckHealthAndClassify() CarrierStats {
 		c.mu.Unlock()
 	}
 
-	if p.lane == "voice" && p.onHeavyDest != nil {
+	if p.onHeavyDest != nil {
 		c.mu.Lock()
 		var heavy []string
 		for _, s := range c.sessions {
 			tot := s.rxBytes.Swap(0) + s.txBytes.Swap(0)
-			if tot > 120*1024 && s.destKey != "" {
+			if tot > 100*1024 && s.destKey != "" {
 				heavy = append(heavy, s.destKey)
 			}
 		}
@@ -1006,6 +1011,7 @@ func newXUDPRouter(srvPool *ServerPool, realtimeCnt *atomic.Int64, pacer *BulkPa
 		srvPool:     srvPool,
 		realtimeCnt: realtimeCnt,
 		pacer:       pacer,
+		onHeavyDest: r.markMediaDest,
 	}
 	return r
 }
@@ -1035,9 +1041,8 @@ func (r *xudpRouter) choosePool(destKey string) *xudpPool {
 			return r.media
 		}
 		r.mu.Unlock()
-		// If Voice lane already holds an active call to another UDP endpoint (e.g. Discord Voice),
-		// isolate this second concurrent UDP endpoint (Discord GoLive Screen Share!) immediately on Media lane!
-		if r.voice.hasDifferentDest(destKey) {
+		// Only split a 2nd concurrent stream onto MediaLane if VoiceLane ALREADY has an active call (<5s, >=15 pkts)
+		if r.voice.hasActiveDifferentDest(destKey) {
 			return r.media
 		}
 	}
@@ -1114,6 +1119,7 @@ func (r *xudpRouter) handleMuxConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 			continue
 		}
 		sess.txBytes.Add(uint64(len(frame)))
+		sess.totalPkts.Add(1)
 		binary.BigEndian.PutUint16(frame[2:4], sid)
 		if err := c.writeFrame(frame); err != nil {
 			return
@@ -1208,6 +1214,7 @@ func (r *xudpRouter) handleUDPConn(inConn stdnet.Conn, inReq *protocol.RequestHe
 		}
 		sess.lastAct.Store(time.Now().UnixNano())
 		sess.txBytes.Add(uint64(dlen))
+		sess.totalPkts.Add(1)
 		if err := c.writeFrame(frame[:total]); err != nil {
 			return
 		}
