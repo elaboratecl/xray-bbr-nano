@@ -41,10 +41,12 @@ flowchart LR
 ### Ключевые оптимизации внутри
 - **Нано-ядро Linux `6.18` (`bzImage-nano`, ~2.8 МБ, Intel + AMD):** `CONFIG_SMP=n`, `CONFIG_SLUB_TINY=y`, `CONFIG_CPU_MITIGATIONS=n`, буферы `hv_netvsc` ужаты до `RX=1MB / TX=512KB / VRSS=1`, встроенные `BBRv1` и `tc fq`.
 - **Разблокировка 500 Мбит/с в 128 МБ VM:** принудительный `net.ipv4.tcp_mem = 16384 24576 32768` (убирает `sndbuf_limited`) + `vm.percpu_pagelist_high_fraction = 10000` (возвращает `24 МБ` из `pcp`-кэша в хост).
-- **Единый «золотой» XUDP-носитель (`xudpCarrier`):** все UDP/XUDP-потоки (`RequestCommandMux`) идут по штатному Xray XUDP поверх **одного проверенного чистого REALITY-сокета** (`SO_PRIORITY=6` -> `fq` Band 0, `DSCP EF`, `TCP_NOTSENT_LOWAT=16 КБ`). При 60-секундной смене порта Discord новая сессия открывается за **`0 мс`** без реролла ТСПУ, а здоровье носителя проверяется через `TCP_INFO`.
-- **Быстрый охотник за ECMP-маршрутом (`dialVPS`):** если первый SYN-ACK медленнее `fastRTTMs`, параллельно проверяются 3 порта с **ранним выходом** по первому чистому и жёстким лимитом ожидания.
-- **Call-Safe очистка ОЗУ:** `FreeOSMemory` / `drop_caches` **никогда** не запускается во время активного звонка/игры (`realtimeConns > 0`).
-- **Ядерный `quickack 1` + автоподбор `MTU`:** убирает `+20–40 мс` задержку Delayed ACK и тихий PMTU blackhole в `WinNAT`.
+- **Split-Lane Dual-Carrier XUDP (`Voice Lane` + `Media Lane`):** автоматически изолирует Discord Voice / Ping (`2–30 КБ/с`, `SO_PRIORITY=6` -> `fq` Band 0, `DSCP EF`, `TCP_NOTSENT_LOWAT=16 КБ`) на отдельный чистый REALITY-носитель, а тяжёлую демку экрана 1080p/1440p60 (`5–15 Мбит/с`) уводит на второй независимый BBRv1+fq носитель — всплески видео и out-of-order сегменты больше не двигают пинг войса.
+- **Call-Aware Bulk Upload Pacing (`SO_MAX_PACING_RATE`):** во время активного звонка/игры плавно дозирует фоновые bulk-аплоады (`32 Мбит/с` на поток), чтобы всплески не забивали буфер `hv_netvsc`/WinNAT/роутера; при выходе из звонка мгновенно снимает лимит обратно на `450+ Мбит/с`.
+- **Multi-VPS Smart Pool & Auto-Failover (`backups[]`):** поддержка резервных REALITY-серверов с фоновым мониторингом, мгновенным автопереключением при сбое/деградации и плавным возвратом на основной VPS — без смены локального ключа в `v2rayN`.
+- **Встроенная Live веб-панель (`http://127.0.0.1:10811`):** прямо внутри `xray-nano` (`<1 МБ` ОЗУ, без браузерных движков) — живые графики RTT/джиттера и скорости за 120с, переключение серверов, добавление резервных `vless://` и кнопка `Re-hunt ECMP` в 1 клик.
+- **Быстрый охотник за ECMP-маршрутом (`dialVPS`):** отсеивает забитые `120–220 мс` ветки провайдера как для real-time носителей, так и для bulk TCP.
+- **Call-Safe очистка ОЗУ + ядерный `quickack 1` (включая loopback `127.0.0.1`):** убирает `+20–40 мс` Delayed ACK на внешнем канале и `40–164 мс` `ato` на локальном плече, а также тихий PMTU blackhole в `WinNAT`.
 
 ---
 
@@ -82,9 +84,13 @@ irm https://raw.githubusercontent.com/elaboratecl/xray-bbr-nano/main/scripts/ins
 powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1
 
 # Быстрые команды
-powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 status       # ОЗУ, RTT/джиттер XUDP-носителя, MTU, fq, quickack
-powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 doctor       # Полная самодиагностика (порт, PMTU, дропы)
-powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 import-link  # Сменить VPS за 3 секунды по новой vless:// ссылке
+powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 status       # ОЗУ, Voice/Media lanes, Failover pool, BBR/fq
+powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 ui           # Открыть живую веб-панель (http://127.0.0.1:10811)
+powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 bench        # Бенчмарк пинга, джиттера и скорости (+ Markdown таблица)
+powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 update       # Автообновление с GitHub Releases по SHA-256
+powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 add-backup   # Добавить резервный VPS (hot-reload без обрыва звонка!)
+powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 doctor       # Полная самодиагностика (порты, PMTU, /32 маршруты, логи)
+powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 import-link  # Сменить основной VPS по новой vless:// ссылке
 powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 key          # Показать и скопировать ключ для v2rayN
 powershell -File C:\xray-bbr-nano\xray-bbr-ctl.ps1 restart      # Перезапустить
 ```

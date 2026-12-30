@@ -1,5 +1,7 @@
 {
+  "name": "Primary-DE",
   "localListen": "0.0.0.0:10810",
+  "webListen": "0.0.0.0:10811",
   "localUUID": "REPLACE_ME_GENERATE_RANDOM_UUID",
   "remoteAddr": "YOUR_VPS_IP:443",
   "remoteIP": "YOUR_VPS_IP",
@@ -12,5 +14,7 @@
   "mtu": 1460,
   "fastRTTMs": 60,
   "degradeRTTMs": 0,
-  "enableXUDPCarrier": true
+  "callBulkPaceMbps": 32,
+  "enableXUDPCarrier": true,
+  "backups": []
 }

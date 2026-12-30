@@ -656,11 +656,13 @@ $cfgFile = Join-Path $InstallDir "xray-nano.json"
 $localUUID = [guid]::NewGuid().ToString()
 $oldRemoteIP = ""
 $oldLocalPort = 0
+$oldBackups = @()
 if (Test-Path $cfgFile) {
     try {
         $oldCfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
         if ($oldCfg.localUUID) { $localUUID = $oldCfg.localUUID }
         if ($oldCfg.remoteIP)  { $oldRemoteIP = $oldCfg.remoteIP }
+        if ($oldCfg.PSObject.Properties.Name -contains "backups" -and $oldCfg.backups) { $oldBackups = @($oldCfg.backups) }
         if ($oldCfg.localListen) {
             $pPart = ($oldCfg.localListen -split ':')[-1]
             if ($pPart -match '^\d+$') { $oldLocalPort = [int]$pPart }
@@ -731,7 +733,9 @@ foreach ($item in @(
 # 6. Write clean xray-nano.json (preserving localUUID read in step 3)
 
 $cfgObj = [ordered]@{
+    name              = if ($parsed.Remark) { $parsed.Remark } else { "Primary" }
     localListen       = "0.0.0.0:$LocalPort"
+    webListen         = "0.0.0.0:10811"
     localUUID         = $localUUID
     remoteAddr        = $parsed.RemoteAddr
     remoteIP          = $parsed.RemoteIP
@@ -744,9 +748,11 @@ $cfgObj = [ordered]@{
     mtu               = $probe.MTU
     fastRTTMs         = $probe.FastRTTMs
     degradeRTTMs      = 0
+    callBulkPaceMbps  = 32
     enableXUDPCarrier = $true
 }
-Write-Utf8NoBom -Path $cfgFile -Text ($cfgObj | ConvertTo-Json -Depth 4) -UnixLF
+if ($oldBackups.Count -gt 0) { $cfgObj["backups"] = $oldBackups }
+Write-Utf8NoBom -Path $cfgFile -Text ($cfgObj | ConvertTo-Json -Depth 6) -UnixLF
 
 # 7. Configure .wslconfig in Nano Mode (preserve original pre-nano backup ONLY once so reinstalls never overwrite it!)
 $wslCfgPath = Join-Path $env:USERPROFILE ".wslconfig"
@@ -943,8 +949,10 @@ Write-Host "  $localUri" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "  Next steps:" -ForegroundColor White
 Write-Host "   1. Open v2rayN (or Happ/Hiddify) -> press Ctrl+V to import -> set it as Active." -ForegroundColor Gray
-Write-Host "   2. Manage anytime:  powershell -ExecutionPolicy Bypass -File `"$InstallDir\xray-bbr-ctl.ps1`"" -ForegroundColor Gray
-Write-Host "   3. (Optional) Tune your Linux VPS too for 99.9% instant ACKs & zero UDP drops:" -ForegroundColor Gray
+Write-Host "   2. Live Web Dashboard:  http://127.0.0.1:10811" -ForegroundColor Cyan
+Write-Host "   3. Manage / Update / Bench / Add Backups:" -ForegroundColor Gray
+Write-Host "      powershell -ExecutionPolicy Bypass -File `"$InstallDir\xray-bbr-ctl.ps1`"" -ForegroundColor Gray
+Write-Host "   4. (Optional) Tune your Linux VPS too for 99.9% instant ACKs & zero UDP drops:" -ForegroundColor Gray
 Write-Host "      curl -fsSL https://raw.githubusercontent.com/$Repo/main/vps/tune-vps.sh | sudo bash" -ForegroundColor DarkCyan
 Write-Host ""
 return 0

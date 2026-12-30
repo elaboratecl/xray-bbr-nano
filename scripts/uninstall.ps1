@@ -32,19 +32,32 @@ Write-Host "`n=== Uninstalling xray-bbr-nano ===" -ForegroundColor Yellow
 Unregister-ScheduledTask -TaskName "Xray-BBR-Nano" -Confirm:$false -ErrorAction SilentlyContinue
 Write-Host "  Removed Scheduled Task 'Xray-BBR-Nano'" -ForegroundColor Gray
 
-# 1.5. Remove persistent /32 VPS bypass route and portproxy rule if present
+# 1.5. Remove persistent /32 VPS bypass routes (primary + backups) and portproxy rules if present
 $cfgFile = Join-Path $InstallDir "xray-nano.json"
 if (Test-Path $cfgFile) {
     try {
         $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
-        if ($cfg.remoteIP) {
-            & route.exe delete $cfg.remoteIP 2>$null | Out-Null
-            Write-Host "  Removed persistent /32 route for $($cfg.remoteIP)" -ForegroundColor Gray
+        $allIPs = @()
+        if ($cfg.remoteIP) { $allIPs += $cfg.remoteIP }
+        if ($cfg.PSObject.Properties.Name -contains "backups" -and $cfg.backups) {
+            foreach ($b in $cfg.backups) { if ($b.remoteIP -and ($allIPs -notcontains $b.remoteIP)) { $allIPs += $b.remoteIP } }
         }
+        foreach ($tip in $allIPs) {
+            & route.exe delete $tip 2>$null | Out-Null
+            Write-Host "  Removed persistent /32 route for $tip" -ForegroundColor Gray
+        }
+        $ports = @()
         $port = [int](($cfg.localListen -split ':')[-1])
-        if ($port -gt 0) {
-            & netsh.exe interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=$port 2>$null | Out-Null
-            Write-Host "  Removed portproxy rule for 127.0.0.1:$port" -ForegroundColor Gray
+        if ($port -gt 0) { $ports += $port }
+        $webPort = 10811
+        if ($cfg.PSObject.Properties.Name -contains "webListen" -and $cfg.webListen -notin @("off", "none", "")) {
+            $wp = ($cfg.webListen -split ':')[-1]
+            if ($wp -match '^\d+$') { $webPort = [int]$wp }
+        }
+        if ($webPort -gt 0 -and ($ports -notcontains $webPort)) { $ports += $webPort }
+        foreach ($pt in $ports) {
+            & netsh.exe interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=$pt 2>$null | Out-Null
+            Write-Host "  Removed portproxy rule for 127.0.0.1:$pt" -ForegroundColor Gray
         }
     } catch {}
 }
