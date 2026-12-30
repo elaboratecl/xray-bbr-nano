@@ -359,18 +359,67 @@ if (-not $Mode) {
     $Mode = if ($mChoice.Trim() -eq "2") { "coexist" } else { "nano" }
 }
 
-# 3. Parse VLESS REALITY credentials (paste vless:// link OR manual)
-if (-not $VlessLink) {
-    Write-Host "`nPaste your FULL VLESS + REALITY (xtls-rprx-vision) link from 3x-ui / v2rayN" -ForegroundColor Cyan
-    Write-Host "  (including vless://... prefix; press Enter for manual input):" -ForegroundColor DarkGray
-    $VlessLink = Read-Host "Full vless:// link"
-}
-
+# 3. Parse VLESS REALITY credentials (auto-detect clipboard, paste vless:// link, OR manual)
 $parsed = $null
 if ($VlessLink.Trim()) {
     $parsed = Parse-VlessUri -Raw $VlessLink
     Write-Host "  Parsed server: $($parsed.RemoteAddr) | SNI: $($parsed.RemoteSNI) | fp: $($parsed.Fingerprint)" -ForegroundColor Green
 } else {
+    # QoL: Auto-detect full vless:// link in clipboard (avoids Windows console paste truncation!)
+    $clipLink = ""
+    try {
+        $cb = (Get-Clipboard -Format Text -ErrorAction SilentlyContinue)
+        if ($cb -is [array]) { $cb = ($cb -join "") }
+        if ($cb) {
+            $cb = $cb.Trim()
+            if ($cb.StartsWith("vless://", [System.StringComparison]::OrdinalIgnoreCase)) {
+                $clipLink = $cb
+            }
+        }
+    } catch {}
+
+    if ($clipLink) {
+        try {
+            $cand = Parse-VlessUri -Raw $clipLink
+            $uMask = $cand.RemoteUUID.Substring(0, 8) + "-****"
+            Write-Host "`n[Clipboard] Detected valid vless:// REALITY link in clipboard:" -ForegroundColor Green
+            Write-Host "  Server: $($cand.RemoteAddr) | SNI: $($cand.RemoteSNI) | UUID: $uMask | fp: $($cand.Fingerprint)" -ForegroundColor White
+            $useClip = Read-Host "Use this link from clipboard? [Y/n]"
+            if ($useClip.Trim() -notmatch '^(n|N)') {
+                $parsed = $cand
+            }
+        } catch {}
+    }
+
+    while (-not $parsed) {
+        Write-Host "`nPaste your FULL VLESS + REALITY (xtls-rprx-vision) link from 3x-ui / v2rayN" -ForegroundColor Cyan
+        Write-Host "  (Tip: copy link to clipboard & type 'c' to read from clipboard, or press Enter for manual input):" -ForegroundColor DarkGray
+        $inLink = (Read-Host "Full vless:// link").Trim()
+        if ($inLink -eq "c" -or $inLink -eq "C") {
+            try {
+                $cb = (Get-Clipboard -Format Text -ErrorAction SilentlyContinue)
+                if ($cb -is [array]) { $cb = ($cb -join "") }
+                $inLink = if ($cb) { $cb.Trim() } else { "" }
+            } catch { $inLink = "" }
+            if (-not $inLink) {
+                Write-Host "  [!] Clipboard is empty. Copy the vless:// link first." -ForegroundColor Yellow
+                continue
+            }
+        }
+        if (-not $inLink) {
+            break
+        }
+        try {
+            $parsed = Parse-VlessUri -Raw $inLink
+            Write-Host "  Parsed server: $($parsed.RemoteAddr) | SNI: $($parsed.RemoteSNI) | fp: $($parsed.Fingerprint)" -ForegroundColor Green
+        } catch {
+            Write-Host "  [!] $_" -ForegroundColor Yellow
+            Write-Host "  Make sure the link contains your 36-char UUID before '@', e.g.: vless://xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx@host:443?..." -ForegroundColor DarkGray
+        }
+    }
+}
+
+if (-not $parsed) {
     $rHost = (Read-Host "VPS IP or domain").Trim()
     $rPort = (Read-Host "VPS port [443]").Trim(); if (-not $rPort) { $rPort = "443" }
     $rUUID = (Read-Host "VLESS UUID").Trim()
