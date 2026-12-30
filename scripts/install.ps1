@@ -132,7 +132,11 @@ function Parse-VlessUri {
     param([string]$Raw)
     $Raw = $Raw.Trim()
     if (-not $Raw.StartsWith("vless://", [System.StringComparison]::OrdinalIgnoreCase)) {
-        throw "URI must start with vless://"
+        if ($Raw -match '^[0-9a-fA-F-]{36}@') {
+            $Raw = "vless://" + $Raw
+        } else {
+            throw "URI must start with vless://"
+        }
     }
     $uri = [System.Uri]$Raw
     $uuid = $uri.UserInfo
@@ -192,6 +196,11 @@ function Measure-PathMTUAndRTT {
     param([string]$TargetIP)
     Write-Host "`n[Probe] Measuring ISP Path MTU & clean baseline RTT to $TargetIP ..." -ForegroundColor Cyan
 
+    # Detect active local VPN TUN adapters (xray_tun / sing-box / Wintun) which spoof ICMP echo locally at <1ms / MTU 1500!
+    $tunUp = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+        $_.Status -eq "Up" -and ($_.Name -match 'xray_tun|sing|wintun|tun|clash|mihomo' -or $_.InterfaceDescription -match 'Wintun|WireGuard|TAP-Windows')
+    }
+
     # 1. Measure baseline ICMP RTT (5 pings)
     $rtts = @()
     $pingOut = & ping.exe -n 5 -w 1000 $TargetIP 2>&1
@@ -200,9 +209,19 @@ function Measure-PathMTUAndRTT {
             $rtts += [int]$matches[1]
         }
     }
+
+    $minRTT = if ($rtts.Count -gt 0) { ($rtts | Measure-Object -Minimum).Minimum } else { -1 }
+    $isFakeLocalTun = ($minRTT -ge 0 -and $minRTT -le 3) -or ($tunUp -and $minRTT -le 5)
+
+    if ($isFakeLocalTun) {
+        Write-Host "  [!] Active VPN TUN detected (local spoofed ${minRTT}ms ICMP reply)!" -ForegroundColor Yellow
+        Write-Host "      Skipping ICMP probe -> using safe defaults: MTU = 1460, fastRTTMs = 60 ms." -ForegroundColor Yellow
+        Write-Host "      Tip: For exact auto-calibration, pause VPN TUN or edit xray-nano.json later." -ForegroundColor DarkGray
+        return [PSCustomObject]@{ MTU = 1460; FastRTTMs = 60 }
+    }
+
     $fastRTT = 60
-    if ($rtts.Count -gt 0) {
-        $minRTT = ($rtts | Measure-Object -Minimum).Minimum
+    if ($minRTT -gt 3) {
         $fastRTT = [int][math]::Max(20, $minRTT + 8)
         Write-Host "  Baseline ICMP minRTT: ${minRTT} ms -> ECMP Fast-Path threshold: ${fastRTT} ms" -ForegroundColor Green
     } else {
@@ -211,9 +230,8 @@ function Measure-PathMTUAndRTT {
 
     # 2. Binary search exact DF (Don't Fragment) Path MTU (payload 1252..1472 -> MTU 1280..1500)
     $mtu = 1460
-    if ($rtts.Count -gt 0) {
+    if ($minRTT -gt 3) {
         $lo = 1252; $hi = 1472; $best = 1432
-        # Quick check 1472 (MTU 1500) first
         $test1500 = & ping.exe -n 1 -w 800 -f -l 1472 $TargetIP 2>&1
         if ($LASTEXITCODE -eq 0 -and ($test1500 -match 'TTL=')) {
             $best = 1472
@@ -229,9 +247,7 @@ function Measure-PathMTUAndRTT {
                 }
             }
         }
-        $mtu = $best + 28
-        # Round down to even boundary and clamp cleanly
-        $mtu = [int]([math]::Floor($mtu / 2) * 2)
+        $mtu = [int]([math]::Floor(($best + 28) / 2) * 2)
         Write-Host "  Exact ISP Path MTU discovered: $mtu (avoids silent WinNAT PMTU blackhole!)" -ForegroundColor Green
     } else {
         Write-Host "  Using safe default MTU = 1460 (Rostelecom/PPPoE safe)" -ForegroundColor Yellow
@@ -242,13 +258,35 @@ function Measure-PathMTUAndRTT {
 
 function Download-ReleaseArtifact {
     param([string]$FileName, [string]$DestPath, [hashtable]$ExpectedHashes, [string]$LocalBundleDir)
-    if ($LocalBundleDir -and (Test-Path (Join-Path $LocalBundleDir $FileName))) {
-        Copy-Item (Join-Path $LocalBundleDir $FileName) $DestPath -Force
-        Write-Host "  Using bundled $FileName" -ForegroundColor Green
-    } else {
-        $url = "https://github.com/$Repo/releases/latest/download/$FileName"
-        Write-Host "  Downloading $FileName ..." -ForegroundColor DarkGray
-        Invoke-WebRequest -Uri $url -OutFile $DestPath -UseBasicParsing
+    # If file already exists with exact expected SHA256 (e.g. locked bzImage-nano on reinstall), skip overwriting!
+    if ((Test-Path $DestPath) -and $ExpectedHashes -and $ExpectedHashes.ContainsKey($FileName)) {
+        $curHash = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($curHash -eq $ExpectedHashes[$FileName].ToLowerInvariant()) {
+            Write-Host "  Already up-to-date (SHA256 match): $FileName" -ForegroundColor DarkGreen
+            return
+        }
+    }
+    $doCopy = {
+        if ($LocalBundleDir -and (Test-Path (Join-Path $LocalBundleDir $FileName))) {
+            $src = Join-Path $LocalBundleDir $FileName
+            if ([System.IO.Path]::GetFullPath($src) -ne [System.IO.Path]::GetFullPath($DestPath)) {
+                Copy-Item $src $DestPath -Force
+            }
+            Write-Host "  Using bundled $FileName" -ForegroundColor Green
+        } else {
+            $url = "https://github.com/$Repo/releases/latest/download/$FileName"
+            Write-Host "  Downloading $FileName ..." -ForegroundColor DarkGray
+            Invoke-WebRequest -Uri $url -OutFile $DestPath -UseBasicParsing
+        }
+    }
+    try {
+        & $doCopy
+    } catch [System.IO.IOException] {
+        # Release Hyper-V/WSL2 file lock (e.g. bzImage-nano in use by running vmmemWSL) and retry once
+        Write-Host "  File locked ($FileName) - stopping WSL2 and retrying..." -ForegroundColor Yellow
+        $null = Invoke-WslRaw -Arguments "--shutdown"
+        Start-Sleep -Seconds 2
+        & $doCopy
     }
     if ($ExpectedHashes -and $ExpectedHashes.ContainsKey($FileName)) {
         $actual = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -314,9 +352,9 @@ if (-not $Mode) {
 
 # 3. Parse VLESS REALITY credentials (paste vless:// link OR manual)
 if (-not $VlessLink) {
-    Write-Host "`nPaste your existing VLESS + REALITY (xtls-rprx-vision) link from 3x-ui / v2rayN" -ForegroundColor Cyan
-    Write-Host "  (Press Enter to enter fields manually instead):" -ForegroundColor DarkGray
-    $VlessLink = Read-Host "vless://"
+    Write-Host "`nPaste your FULL VLESS + REALITY (xtls-rprx-vision) link from 3x-ui / v2rayN" -ForegroundColor Cyan
+    Write-Host "  (including vless://... prefix; press Enter for manual input):" -ForegroundColor DarkGray
+    $VlessLink = Read-Host "Full vless:// link"
 }
 
 $parsed = $null
