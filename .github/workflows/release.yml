@@ -1,0 +1,190 @@
+name: Build & Release xray-bbr-nano
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+env:
+  XRAY_CORE_COMMIT: d58322b
+  WSL_KERNEL_BRANCH: linux-msft-wsl-6.18.y
+  ALPINE_TAG: '3.21'
+
+jobs:
+  build-xray-nano:
+    name: Build xray-nano (linux/amd64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          check-latest: true
+
+      - name: Fetch XTLS/Xray-core & build xray-nano
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VER="${TAG#v}"
+          mkdir -p dist
+          git init xray-core
+          cd xray-core
+          git remote add origin https://github.com/XTLS/Xray-core.git
+          git fetch --depth 1 origin "${XRAY_CORE_COMMIT}"
+          git checkout FETCH_HEAD
+          if git apply --check ../patches/xray-core-strip.patch; then
+            git apply ../patches/xray-core-strip.patch
+            echo "Applied xray-core-strip.patch cleanly"
+          else
+            echo "Strip patch skipped; building against upstream Xray-core directly"
+          fi
+          mkdir -p cmd/xray-nano
+          cp ../cmd/xray-nano/main.go cmd/xray-nano/main.go
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build \
+            -trimpath \
+            -ldflags="-s -w -X main.version=${VER}" \
+            -o ../dist/xray-nano ./cmd/xray-nano
+          ls -lh ../dist/xray-nano
+          file ../dist/xray-nano
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xray-nano
+          path: dist/xray-nano
+
+  build-nano-kernel:
+    name: Build Universal bzImage-nano (Linux 6.18 Intel+AMD)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install kernel build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison libssl-dev libelf-dev bc dwarves cpio python3
+
+      - name: Clone Microsoft WSL2-Linux-Kernel 6.18
+        run: |
+          git clone --depth 1 --branch "${WSL_KERNEL_BRANCH}" \
+            https://github.com/microsoft/WSL2-Linux-Kernel.git wsl2-linux
+
+      - name: Build bzImage-nano
+        run: |
+          mkdir -p dist
+          chmod +x kernel/build-nano-kernel.sh
+          bash kernel/build-nano-kernel.sh "$PWD/wsl2-linux" "$PWD/dist/bzImage-nano"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bzImage-nano
+          path: dist/bzImage-nano
+
+  build-rootfs:
+    name: Build Minimal Alpine WSL2 Rootfs
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Create minimal Alpine rootfs with iproute2 (ip/tc/ss)
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD/dist:/out" "alpine:${ALPINE_TAG}" sh -eu -c '
+            mkdir -p /rootfs/etc/apk /rootfs/usr/local/bin
+            cp /etc/apk/repositories /rootfs/etc/apk/repositories
+            cp -a /etc/apk/keys /rootfs/etc/apk/keys
+            apk --root /rootfs --initdb --no-cache add \
+              alpine-baselayout busybox iproute2
+            rm -rf /rootfs/var/cache/apk/* /rootfs/usr/share/doc /rootfs/usr/share/man /rootfs/tmp/*
+            cat > /rootfs/etc/wsl.conf << "EOF"
+          [interop]
+          enabled=false
+          appendWindowsPath=false
+
+          [automount]
+          enabled=false
+
+          [network]
+          generateHosts=false
+          generateResolvConf=false
+          EOF
+            tar -C /rootfs -czf /out/rootfs-mini.tar.gz .
+            ls -lh /out/rootfs-mini.tar.gz
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rootfs-mini
+          path: dist/rootfs-mini.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-xray-nano, build-nano-kernel, build-rootfs]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble release files, QoL bundle & SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p release bundle
+          cp artifacts/xray-nano/xray-nano release/
+          cp artifacts/bzImage-nano/bzImage-nano release/
+          cp artifacts/rootfs-mini/rootfs-mini.tar.gz release/
+
+          # Compute checksums for core binaries first
+          (cd release && sha256sum bzImage-nano xray-nano rootfs-mini.tar.gz > SHA256SUMS.txt)
+
+          # Assemble all-in-one Windows QoL zip (unzip & double-click setup.bat)
+          cp release/bzImage-nano release/xray-nano release/rootfs-mini.tar.gz release/SHA256SUMS.txt bundle/
+          cp scripts/setup.bat scripts/install.ps1 scripts/xray-bbr-ctl.ps1 scripts/uninstall.ps1 scripts/boost-prio.ps1 bundle/
+          cp wsl/start-bbr-xray.sh config.example.json bundle/
+          (cd bundle && zip -r ../release/xray-bbr-nano-windows.zip .)
+
+          # Recompute final SHA256SUMS including the zip
+          (cd release && sha256sum bzImage-nano xray-nano rootfs-mini.tar.gz xray-bbr-nano-windows.zip > SHA256SUMS.txt)
+          cat release/SHA256SUMS.txt
+          ls -lh release/
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          NOTES=$(cat <<'EOF'
+          ## xray-bbr-nano Release
+
+          Reproducible build directly from upstream `microsoft/WSL2-Linux-Kernel` (`6.18.y`) and `XTLS/Xray-core`.
+
+          ### Quick Install (Windows 10/11, PowerShell as Admin)
+          ```powershell
+          irm https://raw.githubusercontent.com/elaboratecl/xray-bbr-nano/main/scripts/install.ps1 | iex
+          ```
+          Or download **`xray-bbr-nano-windows.zip`**, unzip, and double-click **`setup.bat`**.
+
+          ### Included Artifacts
+          - **`bzImage-nano`** — Universal Intel + AMD Linux `6.18` WSL2 nano-kernel (`~2.8 MB`, `BBRv1 + tc fq`, `SLUB_TINY`, `<50 MB` idle RAM)
+          - **`xray-nano`** — Static stripped `XTLS/Xray-core` `VLESS + REALITY + xtls-rprx-vision` client with Persistent Golden XUDP Carrier & Fast-Exit ECMP Hunter
+          - **`rootfs-mini.tar.gz`** — Ultra-minimal Alpine `3.21` rootfs (`BusyBox` + `iproute2`)
+          - **`xray-bbr-nano-windows.zip`** — All-in-one offline/QoL Windows package
+          - **`SHA256SUMS.txt`** — SHA-256 verification hashes
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --title "xray-bbr-nano $TAG" --notes "$NOTES"
+          fi

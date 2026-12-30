@@ -1,0 +1,522 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+  xray-bbr-nano QoL Windows Installer
+  Installs an ultra-lightweight (<50 MB RAM) WSL2 Linux 6.18 BBRv1+fq + Xray REALITY Vision
+  appliance with Persistent Golden XUDP Carrier & Fast-Exit ECMP Hunter.
+.EXAMPLE
+  irm https://raw.githubusercontent.com/elaboratecl/xray-bbr-nano/main/scripts/install.ps1 | iex
+#>
+param(
+    [string]$InstallDir = "C:\xray-bbr-nano",
+    [string]$Repo = "elaboratecl/xray-bbr-nano",
+    [string]$VlessLink = "",
+    [ValidateSet("", "nano", "coexist")]
+    [string]$Mode = "",
+    [int]$LocalPort = 10810,
+    [switch]$SkipNetworkTweaks
+)
+
+$ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+function Write-Banner {
+    Write-Host ""
+    Write-Host "  ============================================================" -ForegroundColor Cyan
+    Write-Host "     xray-bbr-nano  |  <50 MB WSL2 BBRv1+fq + XUDP Carrier" -ForegroundColor White
+    Write-Host "     Zero WinDivert (FACEIT-safe)  |  100% REALITY + Vision" -ForegroundColor DarkGray
+    Write-Host "  ============================================================" -ForegroundColor Cyan
+    Write-Host ""
+}
+
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Write-Utf8NoBom {
+    param([string]$Path, [string]$Text, [switch]$UnixLF)
+    if ($UnixLF) { $Text = $Text -replace "`r`n", "`n" }
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($Path, $Text, $enc)
+}
+
+function Push-FileToWsl {
+    param([string]$Distro, [string]$LocalPath, [string]$RemotePath, [string]$Chmod = "0644", [switch]$UnixLF)
+    $bytes = [System.IO.File]::ReadAllBytes($LocalPath)
+    if ($UnixLF) {
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes) -replace "`r`n", "`n"
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "wsl.exe"
+    $psi.Arguments = "-d $Distro -u root -- sh -c `"cat > $RemotePath.tmp && chmod $Chmod $RemotePath.tmp && mv -f $RemotePath.tmp $RemotePath`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $proc.StandardInput.Close()
+    $err = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) {
+        throw "Failed to push $RemotePath into WSL ($Distro): $err"
+    }
+}
+
+function Parse-VlessUri {
+    param([string]$Raw)
+    $Raw = $Raw.Trim()
+    if (-not $Raw.StartsWith("vless://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "URI must start with vless://"
+    }
+    $uri = [System.Uri]$Raw
+    $uuid = $uri.UserInfo
+    $hostAddr = $uri.Host
+    $port = if ($uri.Port -gt 0) { $uri.Port } else { 443 }
+
+    $q = @{}
+    $qStr = $uri.Query.TrimStart('?')
+    foreach ($pair in ($qStr -split '&')) {
+        if ($pair -match '^([^=]+)=(.*)$') {
+            $k = [System.Uri]::UnescapeDataString($matches[1]).ToLowerInvariant()
+            $v = [System.Uri]::UnescapeDataString($matches[2])
+            $q[$k] = $v
+        }
+    }
+
+    $sec = if ($q.ContainsKey("security")) { $q["security"].ToLowerInvariant() } else { "" }
+    if ($sec -ne "reality") {
+        throw "Only VLESS + REALITY links are supported (found security='$sec')."
+    }
+    $sni = $q["sni"]
+    $pbk = $q["pbk"]
+    $sid = if ($q.ContainsKey("sid")) { $q["sid"] } else { "" }
+    $spx = if ($q.ContainsKey("spx") -and $q["spx"]) { $q["spx"] } else { "/" }
+    $fp  = if ($q.ContainsKey("fp") -and $q["fp"]) { $q["fp"] } else { "firefox" }
+    $flow = if ($q.ContainsKey("flow")) { $q["flow"] } else { "" }
+    $remark = if ($uri.Fragment) { [System.Uri]::UnescapeDataString($uri.Fragment.TrimStart('#')) } else { "BBR-Nano" }
+
+    if (-not $uuid -or -not $hostAddr -or -not $sni -or -not $pbk) {
+        throw "Incomplete vless:// link (requires uuid, host, sni, pbk)."
+    }
+    if ($flow -and $flow -ne "xtls-rprx-vision") {
+        Write-Warning "Source link flow is '$flow'; xray-nano enforces 'xtls-rprx-vision'."
+    }
+
+    $resolvedIP = $hostAddr
+    if (-not [System.Net.IPAddress]::TryParse($hostAddr, [ref]$null)) {
+        Write-Host "  Resolving $hostAddr ..." -ForegroundColor DarkGray
+        $addrs = [System.Net.Dns]::GetHostAddresses($hostAddr) | Where-Object { $_.AddressFamily -eq "InterNetwork" }
+        if ($addrs) { $resolvedIP = $addrs[0].IPAddressToString }
+    }
+
+    return [PSCustomObject]@{
+        RemoteAddr  = "${resolvedIP}:${port}"
+        RemoteIP    = $resolvedIP
+        RemoteUUID  = $uuid
+        RemoteSNI   = $sni
+        RemotePubK  = $pbk
+        RemoteSID   = $sid
+        RemoteSPX   = $spx
+        Fingerprint = $fp
+        Remark      = $remark
+    }
+}
+
+function Measure-PathMTUAndRTT {
+    param([string]$TargetIP)
+    Write-Host "`n[Probe] Measuring ISP Path MTU & clean baseline RTT to $TargetIP ..." -ForegroundColor Cyan
+
+    # 1. Measure baseline ICMP RTT (5 pings)
+    $rtts = @()
+    $pingOut = & ping.exe -n 5 -w 1000 $TargetIP 2>&1
+    foreach ($line in $pingOut) {
+        if ($line -match '(?:time|время)[=<](\d+)\s*(?:ms|мс)') {
+            $rtts += [int]$matches[1]
+        }
+    }
+    $fastRTT = 60
+    if ($rtts.Count -gt 0) {
+        $minRTT = ($rtts | Measure-Object -Minimum).Minimum
+        $fastRTT = [int][math]::Max(20, $minRTT + 8)
+        Write-Host "  Baseline ICMP minRTT: ${minRTT} ms -> ECMP Fast-Path threshold: ${fastRTT} ms" -ForegroundColor Green
+    } else {
+        Write-Host "  ICMP ping blocked by server/ISP -> using default fastRTTMs = 60 ms (editable in config.json)" -ForegroundColor Yellow
+    }
+
+    # 2. Binary search exact DF (Don't Fragment) Path MTU (payload 1252..1472 -> MTU 1280..1500)
+    $mtu = 1460
+    if ($rtts.Count -gt 0) {
+        $lo = 1252; $hi = 1472; $best = 1432
+        # Quick check 1472 (MTU 1500) first
+        $test1500 = & ping.exe -n 1 -w 800 -f -l 1472 $TargetIP 2>&1
+        if ($LASTEXITCODE -eq 0 -and ($test1500 -match 'TTL=')) {
+            $best = 1472
+        } else {
+            while ($lo -le $hi) {
+                $mid = [int][math]::Floor(($lo + $hi) / 2)
+                $res = & ping.exe -n 1 -w 700 -f -l $mid $TargetIP 2>&1
+                if ($LASTEXITCODE -eq 0 -and ($res -match 'TTL=')) {
+                    $best = $mid
+                    $lo = $mid + 1
+                } else {
+                    $hi = $mid - 1
+                }
+            }
+        }
+        $mtu = $best + 28
+        # Round down to even boundary and clamp cleanly
+        $mtu = [int]([math]::Floor($mtu / 2) * 2)
+        Write-Host "  Exact ISP Path MTU discovered: $mtu (avoids silent WinNAT PMTU blackhole!)" -ForegroundColor Green
+    } else {
+        Write-Host "  Using safe default MTU = 1460 (Rostelecom/PPPoE safe)" -ForegroundColor Yellow
+    }
+
+    return [PSCustomObject]@{ MTU = $mtu; FastRTTMs = $fastRTT }
+}
+
+function Download-ReleaseArtifact {
+    param([string]$FileName, [string]$DestPath, [hashtable]$ExpectedHashes, [string]$LocalBundleDir)
+    if ($LocalBundleDir -and (Test-Path (Join-Path $LocalBundleDir $FileName))) {
+        Copy-Item (Join-Path $LocalBundleDir $FileName) $DestPath -Force
+        Write-Host "  Using bundled $FileName" -ForegroundColor Green
+    } else {
+        $url = "https://github.com/$Repo/releases/latest/download/$FileName"
+        Write-Host "  Downloading $FileName ..." -ForegroundColor DarkGray
+        Invoke-WebRequest -Uri $url -OutFile $DestPath -UseBasicParsing
+    }
+    if ($ExpectedHashes -and $ExpectedHashes.ContainsKey($FileName)) {
+        $actual = (Get-FileHash -Path $DestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $want = $ExpectedHashes[$FileName].ToLowerInvariant()
+        if ($actual -ne $want) {
+            throw "SHA256 mismatch for $FileName! Expected $want, got $actual"
+        }
+        Write-Host "  SHA256 verified: $FileName" -ForegroundColor DarkGreen
+    }
+}
+
+# ======================== MAIN ========================
+Write-Banner
+
+if (-not (Test-IsAdmin)) {
+    if ($PSCommandPath -and (Test-Path $PSCommandPath)) {
+        Write-Host "Requesting Administrator privileges..." -ForegroundColor Yellow
+        $argList = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+        if ($InstallDir) { $argList += @("-InstallDir", "`"$InstallDir`"") }
+        if ($VlessLink)  { $argList += @("-VlessLink", "`"$VlessLink`"") }
+        if ($Mode)       { $argList += @("-Mode", $Mode) }
+        Start-Process powershell.exe -Verb RunAs -ArgumentList $argList
+        exit 0
+    } else {
+        Write-Host "[ERROR] Please run this installer from an Administrator PowerShell window!" -ForegroundColor Red
+        Write-Host "  Right-click Start -> Terminal (Admin) / PowerShell (Admin), then re-run." -ForegroundColor Yellow
+        exit 1
+    }
+}
+
+# Check WSL2 presence
+$wslCmd = Get-Command wsl.exe -ErrorAction SilentlyContinue
+if (-not $wslCmd) {
+    Write-Host "[ERROR] WSL2 is not installed on this PC." -ForegroundColor Red
+    Write-Host "  Run:  wsl --install --no-distribution" -ForegroundColor Yellow
+    Write-Host "  Reboot Windows, then re-run this installer." -ForegroundColor Yellow
+    exit 1
+}
+
+# Detect if running from an unzipped local release folder
+$scriptDir = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { "" }
+$localBundleDir = ""
+foreach ($cand in @($scriptDir, (Split-Path -Parent $scriptDir))) {
+    if ($cand -and (Test-Path (Join-Path $cand "xray-nano")) -and (Test-Path (Join-Path $cand "rootfs-mini.tar.gz"))) {
+        $localBundleDir = $cand
+        break
+    }
+}
+
+# 1. Choose Install Directory
+$dirPrompt = Read-Host "Install directory [Enter for $InstallDir]"
+if ($dirPrompt.Trim()) { $InstallDir = $dirPrompt.Trim() }
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+# 2. Check existing WSL distros & choose Nano vs Coexist mode
+$existingDistros = @(& wsl.exe -l -q 2>$null | ForEach-Object { ($_ -replace "`0", "").Trim() } | Where-Object { $_ -and $_ -ne "bbr-xray" })
+if (-not $Mode) {
+    Write-Host "`nSelect WSL2 Kernel Mode:" -ForegroundColor Cyan
+    Write-Host "  [1] Nano Mode    - <50 MB idle RAM, custom Linux 6.18 BBRv1+fq kernel (Recommended)" -ForegroundColor White
+    Write-Host "  [2] Coexist Mode - Keep your existing .wslconfig / Docker / Ubuntu untouched" -ForegroundColor White
+    if ($existingDistros.Count -gt 0) {
+        Write-Host "  (!) Detected other WSL distros: $($existingDistros -join ', ')" -ForegroundColor Yellow
+        Write-Host "      Nano Mode disables GUI/Docker/9p in global .wslconfig (backup will be saved)." -ForegroundColor Yellow
+    }
+    $mChoice = Read-Host "Choose [1/2, default 1]"
+    $Mode = if ($mChoice.Trim() -eq "2") { "coexist" } else { "nano" }
+}
+
+# 3. Parse VLESS REALITY credentials (paste vless:// link OR manual)
+if (-not $VlessLink) {
+    Write-Host "`nPaste your existing VLESS + REALITY (xtls-rprx-vision) link from 3x-ui / v2rayN" -ForegroundColor Cyan
+    Write-Host "  (Press Enter to enter fields manually instead):" -ForegroundColor DarkGray
+    $VlessLink = Read-Host "vless://"
+}
+
+$parsed = $null
+if ($VlessLink.Trim()) {
+    $parsed = Parse-VlessUri -Raw $VlessLink
+    Write-Host "  Parsed server: $($parsed.RemoteAddr) | SNI: $($parsed.RemoteSNI) | fp: $($parsed.Fingerprint)" -ForegroundColor Green
+} else {
+    $rHost = (Read-Host "VPS IP or domain").Trim()
+    $rPort = (Read-Host "VPS port [443]").Trim(); if (-not $rPort) { $rPort = "443" }
+    $rUUID = (Read-Host "VLESS UUID").Trim()
+    $rSNI  = (Read-Host "REALITY SNI (e.g. your-domain.com)").Trim()
+    $rPubK = (Read-Host "REALITY Public Key (pbk)").Trim()
+    $rSID  = (Read-Host "REALITY Short ID (sid, optional)").Trim()
+    $rSPX  = (Read-Host "REALITY SpiderX (spx) [/]").Trim(); if (-not $rSPX) { $rSPX = "/" }
+    $rFP   = (Read-Host "uTLS Fingerprint [firefox]").Trim(); if (-not $rFP) { $rFP = "firefox" }
+    $rIP = $rHost
+    if (-not [System.Net.IPAddress]::TryParse($rHost, [ref]$null)) {
+        $addrs = [System.Net.Dns]::GetHostAddresses($rHost) | Where-Object { $_.AddressFamily -eq "InterNetwork" }
+        if ($addrs) { $rIP = $addrs[0].IPAddressToString }
+    }
+    $parsed = [PSCustomObject]@{
+        RemoteAddr  = "${rIP}:${rPort}"
+        RemoteIP    = $rIP
+        RemoteUUID  = $rUUID
+        RemoteSNI   = $rSNI
+        RemotePubK  = $rPubK
+        RemoteSID   = $rSID
+        RemoteSPX   = $rSPX
+        Fingerprint = $rFP
+        Remark      = "BBR-Nano"
+    }
+}
+
+$portIn = Read-Host "Local listen port on 127.0.0.1 [$LocalPort]"
+if ($portIn.Trim() -match '^\d+$') { $LocalPort = [int]$portIn.Trim() }
+
+# 4. Auto-probe exact Path MTU and baseline RTT
+$probe = Measure-PathMTUAndRTT -TargetIP $parsed.RemoteIP
+
+# 5. Download & verify release artifacts (SHA256)
+Write-Host "`n[Download] Fetching reproducible release artifacts from github.com/$Repo ..." -ForegroundColor Cyan
+$hashes = @{}
+$sumsPath = Join-Path $InstallDir "SHA256SUMS.txt"
+try {
+    if ($localBundleDir -and (Test-Path (Join-Path $localBundleDir "SHA256SUMS.txt"))) {
+        Copy-Item (Join-Path $localBundleDir "SHA256SUMS.txt") $sumsPath -Force
+    } else {
+        Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest/download/SHA256SUMS.txt" -OutFile $sumsPath -UseBasicParsing
+    }
+    foreach ($line in (Get-Content $sumsPath)) {
+        if ($line -match '^([a-fA-F0-9]{64})\s+\*?(.+)$') {
+            $hashes[$matches[2].Trim()] = $matches[1].Trim()
+        }
+    }
+} catch {
+    Write-Warning "Could not fetch SHA256SUMS.txt (continuing without hash check): $_"
+}
+
+$xrayBin    = Join-Path $InstallDir "xray-nano"
+$rootfsTar  = Join-Path $InstallDir "rootfs-mini.tar.gz"
+$kernelPath = Join-Path $InstallDir "bzImage-nano"
+
+Download-ReleaseArtifact -FileName "xray-nano" -DestPath $xrayBin -ExpectedHashes $hashes -LocalBundleDir $localBundleDir
+Download-ReleaseArtifact -FileName "rootfs-mini.tar.gz" -DestPath $rootfsTar -ExpectedHashes $hashes -LocalBundleDir $localBundleDir
+if ($Mode -eq "nano") {
+    Download-ReleaseArtifact -FileName "bzImage-nano" -DestPath $kernelPath -ExpectedHashes $hashes -LocalBundleDir $localBundleDir
+}
+
+# Fetch/copy companion scripts into InstallDir
+$rawBase = "https://raw.githubusercontent.com/$Repo/main"
+foreach ($item in @(
+    @{ Rel = "wsl/start-bbr-xray.sh";   Dst = "start-bbr-xray.sh" },
+    @{ Rel = "scripts/boost-prio.ps1";  Dst = "boost-prio.ps1" },
+    @{ Rel = "scripts/xray-bbr-ctl.ps1"; Dst = "xray-bbr-ctl.ps1" },
+    @{ Rel = "scripts/uninstall.ps1";   Dst = "uninstall.ps1" }
+)) {
+    $dstFile = Join-Path $InstallDir $item.Dst
+    $localSrc = if ($localBundleDir) { Join-Path $localBundleDir $item.Dst } else { "" }
+    if ($localSrc -and (Test-Path $localSrc)) {
+        if ($localSrc -ne $dstFile) { Copy-Item $localSrc $dstFile -Force }
+    } elseif ($scriptDir -and (Test-Path (Join-Path (Split-Path -Parent $scriptDir) $item.Rel))) {
+        Copy-Item (Join-Path (Split-Path -Parent $scriptDir) $item.Rel) $dstFile -Force
+    } else {
+        Invoke-WebRequest -Uri "$rawBase/$($item.Rel)" -OutFile $dstFile -UseBasicParsing
+    }
+}
+
+# 6. Write clean xray-nano.json (preserving existing localUUID on reinstall)
+$cfgFile = Join-Path $InstallDir "xray-nano.json"
+$localUUID = [guid]::NewGuid().ToString()
+if (Test-Path $cfgFile) {
+    try {
+        $oldCfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+        if ($oldCfg.localUUID) { $localUUID = $oldCfg.localUUID }
+    } catch {}
+}
+
+$cfgObj = [ordered]@{
+    localListen       = "127.0.0.1:$LocalPort"
+    localUUID         = $localUUID
+    remoteAddr        = $parsed.RemoteAddr
+    remoteIP          = $parsed.RemoteIP
+    remoteUUID        = $parsed.RemoteUUID
+    remoteSNI         = $parsed.RemoteSNI
+    remotePubK        = $parsed.RemotePubK
+    remoteSID         = $parsed.RemoteSID
+    remoteSPX         = $parsed.RemoteSPX
+    fingerprint       = $parsed.Fingerprint
+    mtu               = $probe.MTU
+    fastRTTMs         = $probe.FastRTTMs
+    degradeRTTMs      = 0
+    enableXUDPCarrier = $true
+}
+Write-Utf8NoBom -Path $cfgFile -Text ($cfgObj | ConvertTo-Json -Depth 4) -UnixLF
+
+# 7. Configure .wslconfig in Nano Mode (with automatic backup!)
+$wslCfgPath = Join-Path $env:USERPROFILE ".wslconfig"
+if ($Mode -eq "nano") {
+    Write-Host "`n[WSL2] Configuring ultra-slim <50 MB .wslconfig ..." -ForegroundColor Cyan
+    if (Test-Path $wslCfgPath) {
+        $bak = "$wslCfgPath.bak.$(Get-Date -Format 'yyyyMMdd-HHmmss')"
+        Copy-Item $wslCfgPath $bak -Force
+        Write-Host "  Backed up existing .wslconfig -> $bak" -ForegroundColor DarkGray
+    }
+    $escapedKernel = $kernelPath -replace '\\', '\\'
+    $wslCfgText = @"
+[wsl2]
+kernel=$escapedKernel
+networkingMode=nat
+localhostForwarding=true
+dnsTunneling=false
+dnsProxy=false
+firewall=false
+ipv6=false
+autoProxy=false
+guiApplications=false
+gpuSupport=false
+nestedVirtualization=false
+hardwarePerformanceCounters=false
+telemetry=false
+virtio=false
+virtio9p=false
+virtiofs=false
+hostFileSystemAccess=false
+loadKernelModules=false
+loadDefaultKernelModules=false
+memory=128MB
+swap=0
+processors=1
+kernelCommandLine=swiotlb=64 hv_netvsc.ring_size=64 hv_storvsc.storvsc_max_hw_queues=1 mitigations=off page_reporting.page_reporting_order=0
+
+[experimental]
+autoMemoryReclaim=dropcache
+"@
+    Write-Utf8NoBom -Path $wslCfgPath -Text $wslCfgText -UnixLF
+}
+
+# 8. Import/refresh WSL2 distro 'bbr-xray'
+Write-Host "`n[WSL2] Setting up 'bbr-xray' micro-distro ..." -ForegroundColor Cyan
+$rootfsDir = Join-Path $InstallDir "rootfs"
+$hasBbr = (& wsl.exe -l -q 2>$null | ForEach-Object { ($_ -replace "`0", "").Trim() }) -contains "bbr-xray"
+if ($hasBbr) {
+    Write-Host "  Stopping & replacing existing 'bbr-xray' distro..." -ForegroundColor DarkGray
+    & wsl.exe --terminate bbr-xray 2>$null
+    & wsl.exe --unregister bbr-xray 2>$null
+}
+if ($Mode -eq "nano") {
+    & wsl.exe --shutdown 2>$null
+    Start-Sleep -Seconds 2
+}
+New-Item -ItemType Directory -Force -Path $rootfsDir | Out-Null
+& wsl.exe --import bbr-xray $rootfsDir $rootfsTar --version 2
+if ($LASTEXITCODE -ne 0) { throw "wsl --import bbr-xray failed with exit code $LASTEXITCODE" }
+
+# Push files cleanly without UTF-8 BOM
+Push-FileToWsl -Distro "bbr-xray" -LocalPath $xrayBin -RemotePath "/usr/local/bin/xray-nano" -Chmod "0755"
+Push-FileToWsl -Distro "bbr-xray" -LocalPath $cfgFile -RemotePath "/etc/xray-nano.json" -Chmod "0644" -UnixLF
+Push-FileToWsl -Distro "bbr-xray" -LocalPath (Join-Path $InstallDir "start-bbr-xray.sh") -RemotePath "/usr/local/bin/start-bbr-xray.sh" -Chmod "0755" -UnixLF
+
+# 9. Create hidden VBS launcher + Windows Scheduled Task (AtLogOn, Priority=3, Auto-Restart)
+Write-Host "`n[Autostart] Registering Windows Scheduled Task 'Xray-BBR-Nano' ..." -ForegroundColor Cyan
+$vbsPath = Join-Path $InstallDir "start-hidden.vbs"
+$boostPath = Join-Path $InstallDir "boost-prio.ps1"
+$vbsText = @"
+Set WshShell = CreateObject("WScript.Shell")
+WshShell.Run "wsl.exe -d bbr-xray -- /usr/local/bin/start-bbr-xray.sh", 0, False
+WScript.Sleep 6000
+WshShell.Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""$boostPath""", 0, False
+"@
+Write-Utf8NoBom -Path $vbsPath -Text $vbsText
+
+$taskName = "Xray-BBR-Nano"
+Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+$action   = New-ScheduledTaskAction -Execute "wscript.exe" -Argument "`"$vbsPath`""
+$trigger  = New-ScheduledTaskTrigger -AtLogOn
+$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
+    -Priority 3 -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+
+# 10. Optional Windows low-latency network registry tweak (FACEIT-safe, no drivers)
+if (-not $SkipNetworkTweaks) {
+    try {
+        $mmPath = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
+        Set-ItemProperty -Path $mmPath -Name "NetworkThrottlingIndex" -Type DWord -Value 0xffffffff -Force
+        Set-ItemProperty -Path $mmPath -Name "SystemResponsiveness" -Type DWord -Value 10 -Force
+        Write-Host "  Applied Windows NetworkThrottlingIndex=0xffffffff & SystemResponsiveness=10 (active after reboot)" -ForegroundColor DarkGreen
+    } catch {
+        Write-Warning "Could not apply Multimedia SystemProfile registry tweak: $_"
+    }
+}
+
+# 11. Start now & verify live listener!
+Write-Host "`n[Start] Launching Xray-BBR-Nano ..." -ForegroundColor Cyan
+Start-ScheduledTask -TaskName $taskName
+$ready = $false
+for ($i = 0; $i -lt 20; $i++) {
+    Start-Sleep -Milliseconds 600
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $ar = $tcp.BeginConnect("127.0.0.1", $LocalPort, $null, $null)
+        if ($ar.AsyncWaitHandle.WaitOne(300) -and $tcp.Connected) {
+            $tcp.Close()
+            $ready = $true
+            break
+        }
+        $tcp.Close()
+    } catch {}
+}
+
+if (-not $ready) {
+    Write-Warning "127.0.0.1:$LocalPort did not respond within 12s. Run: powershell -File `"$InstallDir\xray-bbr-ctl.ps1`" doctor"
+} else {
+    Start-Sleep -Seconds 3
+    & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $boostPath
+    $vmmem = Get-Process vmmemWSL -ErrorAction SilentlyContinue
+    $ramStr = if ($vmmem) { "$([math]::Round($vmmem.WorkingSet64/1MB,1)) MB" } else { "n/a" }
+    Write-Host "  READY! 127.0.0.1:$LocalPort is live | vmmemWSL RAM: $ramStr" -ForegroundColor Green
+}
+
+# 12. Generate ready-to-import v2rayN / NekoRay / Hiddify key & copy to clipboard!
+$cleanName = [System.Uri]::EscapeDataString("BBR-Nano-$($parsed.Remark)")
+$localUri = "vless://${localUUID}@127.0.0.1:${LocalPort}?encryption=none&security=none&type=raw#${cleanName}"
+try { Set-Clipboard -Value $localUri } catch {}
+
+Write-Host ""
+Write-Host "  ============================================================" -ForegroundColor Green
+Write-Host "   INSTALLATION COMPLETE!" -ForegroundColor White
+Write-Host "  ============================================================" -ForegroundColor Green
+Write-Host ""
+Write-Host "  Your local v2rayN / Hiddify / NekoRay key (COPIED TO CLIPBOARD!):" -ForegroundColor Cyan
+Write-Host "  $localUri" -ForegroundColor Yellow
+Write-Host ""
+Write-Host "  Next steps:" -ForegroundColor White
+Write-Host "   1. Open v2rayN -> press Ctrl+V to import the profile -> set it as Active." -ForegroundColor Gray
+Write-Host "   2. Manage anytime:  powershell -File `"$InstallDir\xray-bbr-ctl.ps1`"" -ForegroundColor Gray
+Write-Host "   3. (Optional) Tune your Linux VPS too for 99.9% instant ACKs & zero UDP drops:" -ForegroundColor Gray
+Write-Host "      curl -fsSL https://raw.githubusercontent.com/$Repo/main/vps/tune-vps.sh | sudo bash" -ForegroundColor DarkCyan
+Write-Host ""

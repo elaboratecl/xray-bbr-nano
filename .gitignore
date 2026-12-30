@@ -1,0 +1,12 @@
+# Local secrets and generated build artifacts
+config.json
+xray-nano.json
+bzImage-nano
+xray-nano
+xray-nano.exe
+rootfs-mini.tar.gz
+*.vhdx
+*.bak*
+*.log
+dist/
+build/

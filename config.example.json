@@ -1,0 +1,16 @@
+{
+  "localListen": "127.0.0.1:10810",
+  "localUUID": "REPLACE_ME_GENERATE_RANDOM_UUID",
+  "remoteAddr": "YOUR_VPS_IP:443",
+  "remoteIP": "YOUR_VPS_IP",
+  "remoteUUID": "YOUR_3XUI_VLESS_UUID",
+  "remoteSNI": "your-sni.example.com",
+  "remotePubK": "YOUR_REALITY_PUBLIC_KEY",
+  "remoteSID": "YOUR_REALITY_SHORT_ID",
+  "remoteSPX": "/",
+  "fingerprint": "firefox",
+  "mtu": 1460,
+  "fastRTTMs": 60,
+  "degradeRTTMs": 0,
+  "enableXUDPCarrier": true
+}

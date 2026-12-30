@@ -1,0 +1,27 @@
+[wsl2]
+kernel=__KERNEL_PATH__
+networkingMode=nat
+localhostForwarding=true
+dnsTunneling=false
+dnsProxy=false
+firewall=false
+ipv6=false
+autoProxy=false
+guiApplications=false
+gpuSupport=false
+nestedVirtualization=false
+hardwarePerformanceCounters=false
+telemetry=false
+virtio=false
+virtio9p=false
+virtiofs=false
+hostFileSystemAccess=false
+loadKernelModules=false
+loadDefaultKernelModules=false
+memory=128MB
+swap=0
+processors=1
+kernelCommandLine=swiotlb=64 hv_netvsc.ring_size=64 hv_storvsc.storvsc_max_hw_queues=1 mitigations=off page_reporting.page_reporting_order=0
+
+[experimental]
+autoMemoryReclaim=dropcache

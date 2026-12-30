@@ -1,0 +1,223 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+  xray-bbr-nano QoL Control & Diagnostic Utility
+.EXAMPLE
+  .\xray-bbr-ctl.ps1 status
+  .\xray-bbr-ctl.ps1 import-link "vless://..."
+  .\xray-bbr-ctl.ps1 doctor
+  .\xray-bbr-ctl.ps1 restart
+#>
+param(
+    [ValidateSet("", "menu", "status", "import-link", "doctor", "restart", "start", "stop", "key")]
+    [string]$Command = "",
+    [string]$Arg = "",
+    [string]$InstallDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+if (-not $InstallDir) {
+    $InstallDir = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { "C:\xray-bbr-nano" }
+}
+$CfgFile  = Join-Path $InstallDir "xray-nano.json"
+$TaskName = "Xray-BBR-Nano"
+
+function Write-Utf8NoBom {
+    param([string]$Path, [string]$Text, [switch]$UnixLF)
+    if ($UnixLF) { $Text = $Text -replace "`r`n", "`n" }
+    [System.IO.File]::WriteAllText($Path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Push-FileToWsl {
+    param([string]$LocalPath, [string]$RemotePath, [string]$Chmod = "0644", [switch]$UnixLF)
+    $bytes = [System.IO.File]::ReadAllBytes($LocalPath)
+    if ($UnixLF) {
+        $text = [System.Text.Encoding]::UTF8.GetString($bytes) -replace "`r`n", "`n"
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = "wsl.exe"
+    $psi.Arguments = "-d bbr-xray -u root -- sh -c `"cat > $RemotePath.tmp && chmod $Chmod $RemotePath.tmp && mv -f $RemotePath.tmp $RemotePath`""
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardInput = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $proc.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $proc.StandardInput.Close()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "Failed to push $RemotePath to WSL" }
+}
+
+function Show-Status {
+    Write-Host "`n=== xray-bbr-nano STATUS ===" -ForegroundColor Cyan
+    $vmmem = Get-Process vmmemWSL -ErrorAction SilentlyContinue
+    if ($vmmem) {
+        $ws = [math]::Round($vmmem.WorkingSet64 / 1MB, 1)
+        $pr = [math]::Round($vmmem.PrivateMemorySize64 / 1MB, 1)
+        Write-Host ("  vmmemWSL : RUNNING | RAM: {0} MB WS ({1} MB Private) | Priority: {2}" -f $ws, $pr, $vmmem.PriorityClass) -ForegroundColor Green
+    } else {
+        Write-Host "  vmmemWSL : STOPPED" -ForegroundColor Red
+        return
+    }
+    $remoteIP = ""
+    if (Test-Path $CfgFile) {
+        try { $remoteIP = (Get-Content $CfgFile -Raw | ConvertFrom-Json).remoteIP } catch {}
+    }
+    $dstFilter = if ($remoteIP) { "dst $remoteIP" } else { "" }
+    $out = & wsl.exe -d bbr-xray -u root -- sh -c "
+        echo '  Kernel   :' \$(uname -r)
+        echo '  Process  :' \$(ps | grep xray-nano | grep -v grep | head -n 1)
+        echo '  Link/MTU :' \$(ip link show eth0 | head -n 1)
+        echo '  Route    :' \$(ip route show default | head -n 1)
+        echo '  Qdisc    :' \$(tc qdisc show dev eth0 | head -n 1)
+        echo '  TCP Cong :' \$(cat /proc/sys/net/ipv4/tcp_congestion_control)
+        echo '  Sockets  :' \$(ss -tin $dstFilter 2>/dev/null | grep -c ESTAB) 'established'
+        echo '--- Active High-Traffic / Voice Carrier Sockets ---'
+        ss -tin $dstFilter | grep -B1 -E 'data_segs_out:[0-9]{3,}' | head -n 12 || true
+    " 2>&1
+    $out | ForEach-Object { Write-Host $_ }
+}
+
+function Show-Key {
+    if (-not (Test-Path $CfgFile)) { throw "Config not found: $CfgFile" }
+    $c = Get-Content $CfgFile -Raw | ConvertFrom-Json
+    $port = ($c.localListen -split ':')[-1]
+    $uri = "vless://$($c.localUUID)@127.0.0.1:${port}?encryption=none&security=none&type=raw#BBR-Nano"
+    try { Set-Clipboard -Value $uri } catch {}
+    Write-Host "`nLocal v2rayN key (copied to clipboard):" -ForegroundColor Cyan
+    Write-Host "  $uri`n" -ForegroundColor Yellow
+}
+
+function Invoke-ImportLink {
+    param([string]$Raw)
+    if (-not $Raw) { $Raw = Read-Host "Paste new vless:// REALITY link" }
+    $Raw = $Raw.Trim()
+    if (-not $Raw.StartsWith("vless://", [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Link must start with vless://"
+    }
+    $uri = [System.Uri]$Raw
+    $q = @{}
+    foreach ($pair in ($uri.Query.TrimStart('?') -split '&')) {
+        if ($pair -match '^([^=]+)=(.*)$') {
+            $q[[System.Uri]::UnescapeDataString($matches[1]).ToLowerInvariant()] = [System.Uri]::UnescapeDataString($matches[2])
+        }
+    }
+    $hostAddr = $uri.Host
+    $port = if ($uri.Port -gt 0) { $uri.Port } else { 443 }
+    $ip = $hostAddr
+    if (-not [System.Net.IPAddress]::TryParse($hostAddr, [ref]$null)) {
+        $addrs = [System.Net.Dns]::GetHostAddresses($hostAddr) | Where-Object { $_.AddressFamily -eq "InterNetwork" }
+        if ($addrs) { $ip = $addrs[0].IPAddressToString }
+    }
+
+    $cfg = Get-Content $CfgFile -Raw | ConvertFrom-Json
+    $cfg.remoteAddr  = "${ip}:${port}"
+    $cfg.remoteIP    = $ip
+    $cfg.remoteUUID  = $uri.UserInfo
+    $cfg.remoteSNI   = $q["sni"]
+    $cfg.remotePubK  = $q["pbk"]
+    $cfg.remoteSID   = if ($q.ContainsKey("sid")) { $q["sid"] } else { "" }
+    $cfg.remoteSPX   = if ($q.ContainsKey("spx") -and $q["spx"]) { $q["spx"] } else { "/" }
+    $cfg.fingerprint = if ($q.ContainsKey("fp") -and $q["fp"]) { $q["fp"] } else { "firefox" }
+
+    # Re-probe clean baseline RTT for new server
+    $rtts = @()
+    foreach ($line in (& ping.exe -n 4 -w 1000 $ip 2>&1)) {
+        if ($line -match '(?:time|время)[=<](\d+)\s*(?:ms|мс)') { $rtts += [int]$matches[1] }
+    }
+    if ($rtts.Count -gt 0) {
+        $minR = ($rtts | Measure-Object -Minimum).Minimum
+        $cfg.fastRTTMs = [int][math]::Max(20, $minR + 8)
+        Write-Host "  Updated fastRTTMs -> $($cfg.fastRTTMs) ms (minRTT=${minR} ms)" -ForegroundColor Green
+    }
+
+    Write-Utf8NoBom -Path $CfgFile -Text ($cfg | ConvertTo-Json -Depth 4) -UnixLF
+    Push-FileToWsl -LocalPath $CfgFile -RemotePath "/etc/xray-nano.json" -Chmod "0644" -UnixLF
+    Write-Host "  Config updated -> $($cfg.remoteAddr) ($($cfg.remoteSNI)). Restarting..." -ForegroundColor Green
+    Invoke-Restart
+}
+
+function Invoke-Restart {
+    & wsl.exe --terminate bbr-xray 2>$null
+    Start-Sleep -Seconds 1
+    if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+        Start-ScheduledTask -TaskName $TaskName
+    } else {
+        $vbs = Join-Path $InstallDir "start-hidden.vbs"
+        if (Test-Path $vbs) { Start-Process wscript.exe -ArgumentList "`"$vbs`"" }
+    }
+    Start-Sleep -Seconds 3
+    Show-Status
+}
+
+function Invoke-Doctor {
+    Write-Host "`n=== xray-bbr-nano DOCTOR ===" -ForegroundColor Cyan
+    if (-not (Test-Path $CfgFile)) { Write-Host "[FAIL] Missing $CfgFile" -ForegroundColor Red; return }
+    $cfg = Get-Content $CfgFile -Raw | ConvertFrom-Json
+    $port = [int](($cfg.localListen -split ':')[-1])
+
+    # 1. Local TCP check
+    try {
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $t = New-Object System.Net.Sockets.TcpClient("127.0.0.1", $port)
+        $sw.Stop(); $t.Close()
+        Write-Host "  [OK] Local listener 127.0.0.1:$port reachable ($($sw.ElapsedMilliseconds) ms)" -ForegroundColor Green
+    } catch {
+        Write-Host "  [FAIL] Cannot connect to 127.0.0.1:$port" -ForegroundColor Red
+    }
+
+    # 2. WSL2 kernel/net checks
+    $chk = & wsl.exe -d bbr-xray -u root -- sh -c "
+        echo CC=\$(cat /proc/sys/net/ipv4/tcp_congestion_control)
+        echo QDISC=\$(tc qdisc show dev eth0 | head -n 1)
+        echo MTU=\$(cat /sys/class/net/eth0/mtu)
+        echo ROUTE=\$(ip route show default | head -n 1)
+        echo DROPS=\$(cat /sys/class/net/eth0/statistics/rx_dropped)/\$(cat /sys/class/net/eth0/statistics/tx_dropped)
+    " 2>&1
+    $chk | ForEach-Object { Write-Host "  $_" }
+
+    # 3. Path MTU DF check against configured remoteIP
+    $payload = [int]$cfg.mtu - 28
+    $pOk = & ping.exe -n 2 -w 1000 -f -l $payload $cfg.remoteIP 2>&1
+    if ($LASTEXITCODE -eq 0 -and ($pOk -match 'TTL=')) {
+        Write-Host "  [OK] DF ping at configured MTU $($cfg.mtu) (payload $payload) to $($cfg.remoteIP) PASSED" -ForegroundColor Green
+    } else {
+        Write-Host "  [WARN] DF ping at MTU $($cfg.mtu) did not pass (ICMP blocked or MTU too high)" -ForegroundColor Yellow
+    }
+
+    # 4. RAM & Priority check
+    $vmmem = Get-Process vmmemWSL -ErrorAction SilentlyContinue
+    if ($vmmem) {
+        Write-Host ("  [OK] vmmemWSL RAM={0} MB WS | Priority={1}" -f [math]::Round($vmmem.WorkingSet64/1MB,1), $vmmem.PriorityClass) -ForegroundColor Green
+    }
+}
+
+if (-not $Command -or $Command -eq "menu") {
+    Write-Host "`n  xray-bbr-nano Control Menu ($InstallDir)" -ForegroundColor Cyan
+    Write-Host "  [1] Status (RAM, RTT, BBR/fq, active carrier)"
+    Write-Host "  [2] Doctor (full self-diagnostic)"
+    Write-Host "  [3] Import new vless:// link (switch VPS in 3s)"
+    Write-Host "  [4] Show & copy local v2rayN key"
+    Write-Host "  [5] Restart"
+    Write-Host "  [6] Stop"
+    $ch = Read-Host "`nChoose [1-6]"
+    switch ($ch.Trim()) {
+        "1" { Show-Status }
+        "2" { Invoke-Doctor }
+        "3" { Invoke-ImportLink "" }
+        "4" { Show-Key }
+        "5" { Invoke-Restart }
+        "6" { & wsl.exe --terminate bbr-xray 2>$null; Write-Host "Stopped." -ForegroundColor Yellow }
+    }
+    exit 0
+}
+
+switch ($Command) {
+    "status"      { Show-Status }
+    "doctor"      { Invoke-Doctor }
+    "import-link" { Invoke-ImportLink $Arg }
+    "key"         { Show-Key }
+    "restart"     { Invoke-Restart }
+    "start"       { Start-ScheduledTask -TaskName $TaskName; Start-Sleep -Seconds 3; Show-Status }
+    "stop"        { & wsl.exe --terminate bbr-xray 2>$null; Write-Host "Stopped." -ForegroundColor Yellow }
+}
