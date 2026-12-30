@@ -134,7 +134,7 @@ function Measure-PathMTUAndRTT {
     $rtts = @()
     $pingOut = & ping.exe -n 5 -w 1000 $TargetIP 2>&1
     foreach ($line in $pingOut) {
-        if ($line -match '[=<](\d+)\s*\S+\s+TTL=') {
+        if ($line -match '[=<](\d+)\s*[^\s=<0-9]+\s+TTL=') {
             $rtts += [int]$matches[1]
         }
     }
