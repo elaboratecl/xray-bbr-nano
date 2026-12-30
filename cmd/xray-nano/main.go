@@ -37,7 +37,7 @@ import (
 	"github.com/xtls/xray-core/transport/internet/reality"
 )
 
-var version = "1.0.0"
+var version = "1.1.0"
 
 type nullLogger struct{}
 
@@ -76,7 +76,7 @@ func loadConfig(path string) (NanoConfig, error) {
 		return NanoConfig{}, fmt.Errorf("parse config %s: %w", path, err)
 	}
 	if cfg.LocalListen == "" {
-		cfg.LocalListen = "127.0.0.1:10810"
+		cfg.LocalListen = "0.0.0.0:10810"
 	}
 	if cfg.Fingerprint == "" {
 		cfg.Fingerprint = "firefox"
@@ -835,13 +835,18 @@ func main() {
 
 	fastRTT := time.Duration(cfg.FastRTTMs) * time.Millisecond
 
-	pubKey, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(cfg.RemotePubK, "="))
+	pbkNorm := strings.NewReplacer("+", "-", "/", "_").Replace(strings.TrimRight(strings.TrimSpace(cfg.RemotePubK), "="))
+	pubKey, err := base64.RawURLEncoding.DecodeString(pbkNorm)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid remotePubK: %v\n", err)
 		os.Exit(1)
 	}
 	shortId := make([]byte, 8)
 	if cfg.RemoteSID != "" {
+		if len(cfg.RemoteSID) > 16 || len(cfg.RemoteSID)%2 != 0 {
+			fmt.Fprintf(os.Stderr, "invalid remoteSID %q: expected even-length hex up to 16 chars\n", cfg.RemoteSID)
+			os.Exit(1)
+		}
 		if _, err := hex.Decode(shortId, []byte(cfg.RemoteSID)); err != nil {
 			fmt.Fprintf(os.Stderr, "invalid remoteSID: %v\n", err)
 			os.Exit(1)

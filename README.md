@@ -62,12 +62,14 @@ irm https://raw.githubusercontent.com/elaboratecl/xray-bbr-nano/main/scripts/ins
 2. Распакуйте в любую папку и запустите двойным кликом **`setup.bat`**.
 
 ### Что сделает установщик автоматически
-1. Предложит режим: **`Nano Mode (<50 МБ ОЗУ)`** или **`Coexist Mode`** (не трогает существующий `.wslconfig`, если вы используете Docker/Ubuntu в WSL2; перед любым изменением делает резервную копию `.wslconfig.bak.*`).
-2. Попросит вставить вашу обычную **`vless://...`** REALITY-ссылку из `3x-ui` / `v2rayN` — сам распарсит IP, UUID, SNI, PublicKey, ShortId, SpiderX, Fingerprint и создаст чистый `xray-nano.json`.
-3. Сам измерит **точный Path MTU** вашего провайдера (`DF ping` бинарным поиском) и **базовый пинг до VPS** для калибровки `fastRTTMs`.
-4. Скачает и проверит по **SHA-256** воспроизводимые артефакты из GitHub Releases (`bzImage-nano`, `xray-nano`, `rootfs-mini.tar.gz`).
-5. Настроит автозапуск через Планировщик Windows (`Xray-BBR-Nano`, скрытый запуск, приоритет `AboveNormal`, автоперезапуск).
-6. Сгенерирует локальный ключ `vless://<uuid>@127.0.0.1:10810...` и **сразу скопирует его в буфер обмена** — останется нажать `Ctrl+V` в `v2rayN` и выбрать новый профиль!
+1. Проверит наличие **WSL2** (если не установлен — предложит установить в 1 клик через `wsl --install --no-distribution`).
+2. Предложит режим: **`Nano Mode (<50 МБ ОЗУ)`** или **`Coexist Mode`** (не трогает существующий `.wslconfig`, если вы используете Docker/Ubuntu в WSL2; перед изменением один раз сохранит оригинал в `.wslconfig.bak.orig`).
+3. Автоматически подхватит **`vless://...`** REALITY-ссылку из буфера обмена (или примет вставку вручную, включая кастомные ID 1–30 символов UUIDv5 и любые эмодзи в `#remark`) — сам распарсит IP, UUID, SNI, PublicKey, ShortId, SpiderX, Fingerprint и создаст чистый `xray-nano.json`.
+4. Закрепит постоянный прямой **`/32`-маршрут** до вашего VPS через физический адаптер (исключая Radmin/Wintun/WireGuard/WARP и т.д.), чтобы режим TUN в `v2rayN` / `Happ` / `Hiddify` / `sing-box` никогда не уходил в петлю маршрутизации.
+5. Измерит **точный Path MTU** вашего провайдера (`DF ping` бинарным поиском) и **базовый пинг до VPS** для калибровки `fastRTTMs`.
+6. Скачает и проверит по **SHA-256** воспроизводимые артефакты из GitHub Releases (`bzImage-nano`, `xray-nano`, `rootfs-mini.tar.gz`).
+7. Настроит автозапуск через Планировщик Windows (`Xray-BBR-Nano`, скрытый запуск, приоритет `AboveNormal`, автоперезапуск) и при неактивном `wslrelay` автоматически поднимет мост `netsh portproxy` (с автообновлением IP после каждой перезагрузки Windows).
+8. Сгенерирует универсальный локальный ключ `vless://<uuid>@127.0.0.1:10810?encryption=none&security=none&type=tcp#...` и **сразу скопирует его в буфер обмена** — останется нажать `Ctrl+V` в `v2rayN` / `Happ` / `Hiddify` / `NekoRay` и выбрать новый профиль!
 
 ---
 
@@ -110,7 +112,7 @@ curl -fsSL https://raw.githubusercontent.com/elaboratecl/xray-bbr-nano/main/vps/
 
 ```json
 {
-  "localListen": "127.0.0.1:10810",
+  "localListen": "0.0.0.0:10810",
   "localUUID": "GENERATED_LOCAL_UUID",
   "remoteAddr": "YOUR_VPS_IP:443",
   "remoteIP": "YOUR_VPS_IP",

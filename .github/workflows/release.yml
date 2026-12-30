@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v1.0.0)'
+        description: 'Release tag (e.g. v1.1.0)'
         required: true
-        default: 'v1.0.0'
+        default: 'v1.1.0'
 
 permissions:
   contents: write
@@ -166,9 +166,16 @@ jobs:
           set -euo pipefail
           TAG="${{ inputs.tag || github.ref_name }}"
           NOTES=$(cat <<'EOF'
-          ## xray-bbr-nano Release
+          ## xray-bbr-nano v1.1.0
 
           Reproducible build directly from upstream `microsoft/WSL2-Linux-Kernel` (`6.18.y`) and `XTLS/Xray-core`.
+
+          ### Highlights & Fixes in v1.1.0
+          - **Kernel (`bzImage-nano`)**: Enabled `CONFIG_COMPACTION=y` + `CONFIG_MIGRATION=y`, eliminating `WSL MemoryReclaim open(/proc/sys/vm/compact_memory) failed 2` errors in `dmesg` and improving long-uptime page reclaim while keeping `<50 MB` idle RAM.
+          - **Anti-TUN-Loop & `wslrelay` Resilience**: Automatically pins a persistent physical-NIC `/32` bypass route for the VPS IP (filtering out Wintun, Radmin VPN, WireGuard, OpenVPN TAP, WARP, Hyper-V, etc.) *before* MTU/RTT probing; listens on `0.0.0.0:<port>` inside private WSL2 NAT and auto-bridges via `netsh portproxy` (auto-refreshed on every Windows boot when WSL2 `eth0` DHCP IP changes).
+          - **Universal Key & VLESS Parsing**: Generates universal `type=tcp` local keys (v2rayN, Happ, Hiddify, NekoRay, sing-box), auto-detects `vless://` links from clipboard, supports Xray-core custom 1–30 char UUIDv5 IDs, handles emojis/brackets in `#remark` and invisible chat copy-paste chars, and validates `pbk`, `sid`, `flow`, `type`, IPv4, and port conflicts.
+          - **Windows PowerShell 5.1 & Locale Hardening**: Pure 7-bit ASCII zero-BOM scripts, locale-agnostic ping/WSL/lock detection (works on RU/EN/DE/FR/ZH Windows), native Win32 stdin redirection (`<`) preventing UTF-8 BOM ELF corruption, UTF-16LE `start-hidden.vbs`, non-closing `irm | iex` exit handling, original `.wslconfig.bak.orig` preservation, and self-elevating `uninstall.ps1`.
+          - **Enhanced Diagnostics & VPS Tuner**: `xray-bbr-ctl.ps1 doctor` checks process, listener, `eth0` IP, `/tmp/xray-nano.log`, `wslrelay`/`portproxy`, `/32` bypass route, and DF MTU ping; `vps/tune-vps.sh` safely applies only its own sysctl file, loads `tcp_bbr`/`sch_fq`, and handles ARM64 and point-to-point routes.
 
           ### Quick Install (Windows 10/11, PowerShell as Admin)
           ```powershell
@@ -177,7 +184,7 @@ jobs:
           Or download **`xray-bbr-nano-windows.zip`**, unzip, and double-click **`setup.bat`**.
 
           ### Included Artifacts
-          - **`bzImage-nano`** — Universal Intel + AMD Linux `6.18` WSL2 nano-kernel (`~2.8 MB`, `BBRv1 + tc fq`, `SLUB_TINY`, `<50 MB` idle RAM)
+          - **`bzImage-nano`** — Universal Intel + AMD Linux `6.18` WSL2 nano-kernel (`~2.8 MB`, `BBRv1 + tc fq + COMPACTION`, `SLUB_TINY`, `<50 MB` idle RAM)
           - **`xray-nano`** — Static stripped `XTLS/Xray-core` `VLESS + REALITY + xtls-rprx-vision` client with Persistent Golden XUDP Carrier & Fast-Exit ECMP Hunter
           - **`rootfs-mini.tar.gz`** — Ultra-minimal Alpine `3.21` rootfs (`BusyBox` + `iproute2`)
           - **`xray-bbr-nano-windows.zip`** — All-in-one offline/QoL Windows package
@@ -185,6 +192,7 @@ jobs:
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "xray-bbr-nano $TAG" --notes "$NOTES"
             gh release upload "$TAG" release/* --clobber
           else
             gh release create "$TAG" release/* --title "xray-bbr-nano $TAG" --notes "$NOTES"
