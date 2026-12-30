@@ -19,14 +19,18 @@ Write-Host "`n=== Uninstalling xray-bbr-nano ===" -ForegroundColor Yellow
 Unregister-ScheduledTask -TaskName "Xray-BBR-Nano" -Confirm:$false -ErrorAction SilentlyContinue
 Write-Host "  Removed Scheduled Task 'Xray-BBR-Nano'" -ForegroundColor Gray
 
-# 1.5. Remove persistent /32 VPS bypass route if present
+# 1.5. Remove persistent /32 VPS bypass route and portproxy rule if present
 $cfgFile = Join-Path $InstallDir "xray-nano.json"
 if (Test-Path $cfgFile) {
     try {
-        $vpsIP = (Get-Content $cfgFile -Raw | ConvertFrom-Json).remoteIP
-        if ($vpsIP) {
-            & route.exe delete $vpsIP 2>$null | Out-Null
-            Write-Host "  Removed persistent /32 route for $vpsIP" -ForegroundColor Gray
+        $cfg = Get-Content $cfgFile -Raw | ConvertFrom-Json
+        if ($cfg.remoteIP) {
+            & route.exe delete $cfg.remoteIP 2>$null | Out-Null
+            Write-Host "  Removed persistent /32 route for $($cfg.remoteIP)" -ForegroundColor Gray
+        }
+        $port = [int](($cfg.localListen -split ':')[-1])
+        if ($port -gt 0) {
+            & netsh.exe interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=$port 2>$null | Out-Null
         }
     } catch {}
 }

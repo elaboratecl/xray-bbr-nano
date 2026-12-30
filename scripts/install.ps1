@@ -537,7 +537,7 @@ if (Test-Path $cfgFile) {
 }
 
 $cfgObj = [ordered]@{
-    localListen       = "127.0.0.1:$LocalPort"
+    localListen       = "0.0.0.0:$LocalPort"
     localUUID         = $localUUID
     remoteAddr        = $parsed.RemoteAddr
     remoteIP          = $parsed.RemoteIP
@@ -664,28 +664,44 @@ if (-not $SkipNetworkTweaks) {
     }
 }
 
-# 11. Start now & verify live listener!
+# 11. Start now & verify live listener (with automatic netsh portproxy fallback if wslrelay is inactive!)
 Write-Host "`n[Start] Launching Xray-BBR-Nano ..." -ForegroundColor Cyan
 Start-ScheduledTask -TaskName $taskName
-$ready = $false
-for ($i = 0; $i -lt 20; $i++) {
-    Start-Sleep -Milliseconds 600
+
+function Test-LocalPortOpen([int]$Port) {
     try {
         $tcp = New-Object System.Net.Sockets.TcpClient
-        $ar = $tcp.BeginConnect("127.0.0.1", $LocalPort, $null, $null)
-        if ($ar.AsyncWaitHandle.WaitOne(300) -and $tcp.Connected) {
-            $tcp.Close()
-            $ready = $true
-            break
-        }
+        $ar = $tcp.BeginConnect("127.0.0.1", $Port, $null, $null)
+        $ok = ($ar.AsyncWaitHandle.WaitOne(350) -and $tcp.Connected)
         $tcp.Close()
-    } catch {}
+        return $ok
+    } catch { return $false }
+}
+
+$ready = $false
+for ($i = 0; $i -lt 10; $i++) {
+    Start-Sleep -Milliseconds 600
+    if (Test-LocalPortOpen -Port $LocalPort) { $ready = $true; break }
+}
+
+# Fallback: if WSL2 wslrelay.exe did not bind 127.0.0.1:$LocalPort, bridge via Windows native portproxy -> WSL eth0 IP
+if (-not $ready) {
+    $ipRes = Invoke-WslRaw -Arguments "-d bbr-xray -u root -- ip -4 addr show eth0"
+    $m = [regex]::Match($ipRes.StdOut, 'inet (\d+\.\d+\.\d+\.\d+)')
+    if ($m.Success) {
+        $wslIP = $m.Groups[1].Value
+        Write-Host "  wslrelay inactive -> bridging 127.0.0.1:$LocalPort -> ${wslIP}:$LocalPort via netsh portproxy" -ForegroundColor Yellow
+        & netsh.exe interface portproxy delete v4tov4 listenaddress=127.0.0.1 listenport=$LocalPort 2>$null | Out-Null
+        & netsh.exe interface portproxy add v4tov4 listenaddress=127.0.0.1 listenport=$LocalPort connectaddress=$wslIP connectport=$LocalPort 2>$null | Out-Null
+        Start-Sleep -Milliseconds 500
+        $ready = Test-LocalPortOpen -Port $LocalPort
+    }
 }
 
 if (-not $ready) {
-    Write-Warning "127.0.0.1:$LocalPort did not respond within 12s. Run: powershell -File `"$InstallDir\xray-bbr-ctl.ps1`" doctor"
+    Write-Warning "127.0.0.1:$LocalPort did not respond. Run: powershell -File `"$InstallDir\xray-bbr-ctl.ps1`" doctor"
 } else {
-    Start-Sleep -Seconds 3
+    Start-Sleep -Seconds 2
     & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $boostPath
     $vmmem = Get-Process vmmemWSL -ErrorAction SilentlyContinue
     $ramStr = if ($vmmem) { "$([math]::Round($vmmem.WorkingSet64/1MB,1)) MB" } else { "n/a" }
