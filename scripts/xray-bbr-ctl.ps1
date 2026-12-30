@@ -159,6 +159,15 @@ function Invoke-ImportLink {
 
     Write-Utf8NoBom -Path $CfgFile -Text ($cfg | ConvertTo-Json -Depth 4) -UnixLF
     Push-FileToWsl -LocalPath $CfgFile -RemotePath "/etc/xray-nano.json" -Chmod "0644" -UnixLF
+    # Pin /32 direct host route for the new VPS IP to prevent TUN routing loops
+    $phys = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object { $_.NextHop -and $_.NextHop -ne "0.0.0.0" -and $_.InterfaceAlias -notmatch 'xray_tun|sing|wintun|tun|clash|mihomo|vEthernet|WireGuard|Tailscale|ZeroTier' } |
+        Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
+    if ($phys) {
+        & route.exe delete $ip 2>$null | Out-Null
+        & route.exe -p add $ip mask 255.255.255.255 $phys.NextHop metric 1 if $phys.InterfaceIndex 2>$null | Out-Null
+        Write-Host "  Pinned TUN-bypass route: $ip/32 -> $($phys.NextHop) ($($phys.InterfaceAlias))" -ForegroundColor Green
+    }
     Write-Host "  Config updated -> $($cfg.remoteAddr) ($($cfg.remoteSNI)). Restarting..." -ForegroundColor Green
     Invoke-Restart
 }
@@ -211,6 +220,15 @@ echo "DROPS=$(cat /sys/class/net/eth0/statistics/rx_dropped)/$(cat /sys/class/ne
         Write-Host "  [OK] DF ping at configured MTU $mtuVal (payload $payload) to $($cfg.remoteIP) PASSED" -ForegroundColor Green
     } else {
         Write-Host "  [WARN] DF ping at MTU $mtuVal did not pass (ICMP blocked or MTU too high)" -ForegroundColor Yellow
+    }
+
+    # 3.5. Verify anti-TUN-loop /32 host route for VPS IP
+    $vpsRoute = Get-NetRoute -DestinationPrefix "$($cfg.remoteIP)/32" -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($vpsRoute -and $vpsRoute.NextHop -ne "0.0.0.0") {
+        Write-Host "  [OK] Anti-TUN-loop route: $($cfg.remoteIP)/32 -> $($vpsRoute.NextHop) ($($vpsRoute.InterfaceAlias))" -ForegroundColor Green
+    } else {
+        Write-Host "  [FAIL] Missing $($cfg.remoteIP)/32 direct host route! VPN TUN mode will loop!" -ForegroundColor Red
+        Write-Host "         Fix: run boost-prio.ps1 as Admin or re-run install.ps1" -ForegroundColor Yellow
     }
 
     # 4. RAM & Priority check

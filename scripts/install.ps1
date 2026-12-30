@@ -104,6 +104,31 @@ function Ensure-Wsl2Installed {
     $null = Invoke-WslRaw -Arguments "--set-default-version 2"
 }
 
+function Ensure-VpsDirectRoute {
+    param([string]$TargetIP)
+    if (-not $TargetIP -or -not [System.Net.IPAddress]::TryParse($TargetIP, [ref]$null)) { return }
+    # Find the real physical IPv4 default gateway (exclude VPN TUN & WSL virtual adapters!)
+    $physRoute = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+        Where-Object {
+            $_.NextHop -and $_.NextHop -ne "0.0.0.0" -and
+            $_.InterfaceAlias -notmatch 'xray_tun|sing|wintun|tun|clash|mihomo|vEthernet|WireGuard|Tailscale|ZeroTier'
+        } | Sort-Object RouteMetric, InterfaceMetric | Select-Object -First 1
+    if (-not $physRoute) {
+        Write-Warning "Could not auto-detect physical gateway for $TargetIP/32 TUN-bypass route."
+        return
+    }
+    $gw = $physRoute.NextHop
+    $ifIdx = $physRoute.InterfaceIndex
+    $ifName = $physRoute.InterfaceAlias
+    & route.exe delete $TargetIP 2>$null | Out-Null
+    & route.exe -p add $TargetIP mask 255.255.255.255 $gw metric 1 if $ifIdx 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "  Added persistent TUN-bypass route: $TargetIP/32 -> $gw ($ifName)" -ForegroundColor Green
+    } else {
+        Write-Warning "route -p add $TargetIP via $gw failed (exit $LASTEXITCODE)"
+    }
+}
+
 function Push-FileToWsl {
     param([string]$Distro, [string]$LocalPath, [string]$RemotePath, [string]$Chmod = "0644", [switch]$UnixLF)
     $srcPath = $LocalPath
@@ -621,6 +646,11 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
     -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
     -Priority 3 -MultipleInstances IgnoreNew
 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+
+# 9.5. Add persistent /32 Windows host route for VPS IP so VPN TUN adapters (v2rayN/Happ/Hiddify/sing-box)
+# NEVER hijack WSL2 WinNAT packets back into 127.0.0.1:10810 (prevents infinite TUN routing loop!)
+Write-Host "`n[Routing] Pinning direct /32 bypass route for VPS $($parsed.RemoteIP) (anti-TUN-loop) ..." -ForegroundColor Cyan
+Ensure-VpsDirectRoute -TargetIP $parsed.RemoteIP
 
 # 10. Optional Windows low-latency network registry tweak (FACEIT-safe, no drivers)
 if (-not $SkipNetworkTweaks) {
