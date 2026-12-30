@@ -330,10 +330,12 @@ Ensure-Wsl2Installed
 # Detect if running from an unzipped local release folder
 $scriptDir = if ($PSCommandPath) { Split-Path -Parent $PSCommandPath } else { "" }
 $localBundleDir = ""
-foreach ($cand in @($scriptDir, (Split-Path -Parent $scriptDir))) {
-    if ($cand -and (Test-Path (Join-Path $cand "xray-nano")) -and (Test-Path (Join-Path $cand "rootfs-mini.tar.gz"))) {
-        $localBundleDir = $cand
-        break
+if ($scriptDir) {
+    foreach ($cand in @($scriptDir, (Split-Path -Parent $scriptDir))) {
+        if ($cand -and (Test-Path (Join-Path $cand "xray-nano")) -and (Test-Path (Join-Path $cand "rootfs-mini.tar.gz"))) {
+            $localBundleDir = $cand
+            break
+        }
     }
 }
 
